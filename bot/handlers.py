@@ -17,7 +17,6 @@ from automation.sso_flow import run_sso_flow
 
 log = get_logger("Handlers")
 
-# قوالب VLESS و JSON
 VLESS_TEMPLATE = (
     "vless://aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000@google.com:443"
     "?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none"
@@ -51,24 +50,20 @@ def build_darktunnel_uri_with_host(new_host: str) -> str:
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
 
-# نظام الطابور
 class JobQueue:
     def __init__(self):
         self.queue = []
         self.counter = 0
-        self.current = None
-        self.lock = asyncio.Lock()
         self.is_processing = False
 
-    async def add(self, user_id, chat_id, sso_url, user_tag, password):
-        async with self.lock:
-            self.counter += 1
-            num = self.counter
-            self.queue.append({
-                "num": num, "user_id": user_id, "chat_id": chat_id,
-                "sso_url": sso_url, "user_tag": user_tag, "password": password
-            })
-            return num
+    async def add(self, user_id, chat_id, sso_url, user_tag):
+        self.counter += 1
+        num = self.counter
+        self.queue.append({
+            "num": num, "user_id": user_id, "chat_id": chat_id,
+            "sso_url": sso_url, "user_tag": user_tag
+        })
+        return num
 
 queue = JobQueue()
 
@@ -83,10 +78,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "https://www.skills.google/focuses/82384?parent=catalog\n\n"
         "@DDarkNetConfigs_1"
     )
-    await update.message.reply_text(welcome_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=main_menu())
+    await update.message.reply_text(welcome_msg, reply_markup=main_menu())
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(messages.WELCOME, parse_mode=ParseMode.MARKDOWN)
+    await update.message.reply_text(messages.WELCOME)
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("📊 البوت يعمل بشكل طبيعي.")
@@ -105,13 +100,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_tag = f"@{user.username}" if user.username else f"@{user.first_name}"
 
-    # استخراج الباسورد إن وجد في الرابط
-    password = None
-    parts = text.split()
-    if len(parts) > 1:
-        password = parts[1]
-
-    num = await queue.add(user.id, update.effective_chat.id, sso_url, user_tag, password)
+    num = await queue.add(user.id, update.effective_chat.id, sso_url, user_tag)
 
     await update.message.reply_text(
         f"📥 تم استلام الرابط رقم {num} وسيبدأ الآن.\n"
@@ -120,12 +109,11 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not queue.is_processing:
         queue.is_processing = True
-        asyncio.create_task(process_queue(update.effective_chat.id, user.id, context))
+        asyncio.create_task(process_queue(update.effective_chat.id, context))
 
-async def process_queue(chat_id, user_id, context):
+async def process_queue(chat_id, context):
     while queue.queue:
-        item = queue.queue.pop(0)
-        job = item
+        job = queue.queue.pop(0)
         browser = StealthBrowser()
         try:
             ctx = await browser.start()
@@ -142,22 +130,19 @@ async def process_queue(chat_id, user_id, context):
             if result and "domain" in result:
                 domain = result["domain"]
                 
-                # إرسال VLESS
                 vless = VLESS_TEMPLATE.format(domain=domain)
-                await context.bot.send_message(chat_id=chat_id, text=f"📋 **VLESS:**\n`{vless}`", parse_mode=ParseMode.MARKDOWN)
+                await context.bot.send_message(chat_id=chat_id, text=f"📋 VLESS:\n{vless}")
                 
-                # إرسال JSON
                 json_cfg = JSON_TEMPLATE.replace("__DOMAIN__", domain)
-                await context.bot.send_message(chat_id=chat_id, text=f"📄 **JSON:**\n```json\n{json_cfg}\n```", parse_mode=ParseMode.MARKDOWN)
+                await context.bot.send_message(chat_id=chat_id, text=f"📄 JSON:\n{json_cfg}")
 
-                # إرسال ملف DarkTunnel
                 try:
                     new_uri = build_darktunnel_uri_with_host(domain)
                     safe_domain = "".join(c for c in domain.lower() if c.isalnum() or c in ".-_")[:40]
                     filename = f"زين و اسيا مجاني - {safe_domain}.dark"
                     bio = io.BytesIO(new_uri.encode("utf-8"))
                     bio.name = filename
-                    await context.bot.send_document(chat_id=chat_id, document=bio, filename=filename, caption=f"✅ ملف DarkTunnel جاهز:\n`{domain}`")
+                    await context.bot.send_document(chat_id=chat_id, document=bio, filename=filename, caption=f"✅ ملف DarkTunnel جاهز:\n{domain}")
                 except Exception as e:
                     log.warning(f"⚠️ dark: {e}")
 
@@ -174,4 +159,4 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "status":
         await status_cmd(update, context)
     elif query.data == "help":
-        await query.message.reply_text(messages.WELCOME, parse_mode=ParseMode.MARKDOWN)
+        await query.message.reply_text(messages.WELCOME)
