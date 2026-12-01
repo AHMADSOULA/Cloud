@@ -1,6 +1,3 @@
-"""
-automation/console.py
-"""
 import asyncio
 from playwright.async_api import expect
 from utils.logger import get_logger
@@ -14,7 +11,6 @@ class CloudConsole:
         self.user_tag = user_tag or "@user"
 
     async def check_for_password(self, page):
-        """فحص ما إذا كانت الصفحة تطلب كلمة مرور"""
         url = page.url
         if "challenge/pwd" in url or "signin/v2/challenge" in url:
             return True
@@ -84,8 +80,7 @@ class CloudConsole:
             await page.get_by_role("radio", name="Instance-based").click()
             try:
                 await page.get_by_role("button", name="Hide").click(timeout=2000)
-            except: 
-                pass
+            except: pass
             await page.keyboard.press("End")
             await page.wait_for_timeout(1000)
             create_btn = page.get_by_role("button", name="Create")
