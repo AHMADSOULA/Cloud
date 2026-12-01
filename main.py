@@ -6,20 +6,25 @@ from utils.logger import get_logger
 
 log = get_logger("Main")
 
-
 async def post_init(app):
     await init_db()
     log.info("✅ DB ready")
 
-
 async def route_text(update, context):
+    # إذا كان البوت ينتظر كلمة السر من هذا المستخدم
+    if context.user_data.get('waiting_for_pass'):
+        context.user_data['pass_value'] = update.message.text
+        context.user_data['waiting_for_pass'] = False
+        if 'pass_event' in context.user_data:
+            context.user_data['pass_event'].set()
+        return
+
     from utils.helpers import extract_urls
     text = update.message.text or ""
     if extract_urls(text):
         await handlers.handle_url(update, context)
         return
     await update.message.reply_text("ℹ️ أرسل /start للبدء.")
-
 
 def main():
     log.info("🚀 starting...")
@@ -31,7 +36,6 @@ def main():
     app.add_handler(CallbackQueryHandler(handlers.button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_text))
     app.run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=True)
-
 
 if __name__ == "__main__":
     main()
