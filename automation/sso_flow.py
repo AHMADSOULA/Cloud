@@ -1,12 +1,8 @@
-"""
-automation/sso_flow.py
-"""
 import re
 import io
 import asyncio
 from urllib.parse import urlparse, parse_qs
 from telegram import InputFile
-
 from automation.console import CloudConsole
 from utils.logger import get_logger
 
@@ -30,7 +26,7 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
     log.info(f"🚀 SSO flow — project={project_id}")
     console = CloudConsole(context, user_tag=user_tag)
 
-    await bot.send_message(chat_id, "☁️ **GC.Run**\n✅ تم استلام الرابط. جاري التنفيذ الآن...")
+    await bot.send_message(chat_id, "☁️ GC.Run\n✅ تم استلام الرابط. جاري التنفيذ الآن...")
     await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 1) فتح رابط الطالب...")
 
     page = await context.new_page()
@@ -44,14 +40,13 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
             await bot.send_photo(
                 chat_id=chat_id, 
                 photo=InputFile(io.BytesIO(screenshot_bytes), filename="pass.png"),
-                caption="🔐 **مطلوب كلمة السر**\n\nأرسل كلمة السر هنا."
+                caption="🔐 مطلوب كلمة السر\n\nأرسل كلمة السر هنا الآن."
             )
             
             user_data['waiting_for_pass'] = True
             user_data['pass_event'] = asyncio.Event()
             
             try:
-                # الانتظار 3 دقائق (180 ثانية)
                 await asyncio.wait_for(user_data['pass_event'].wait(), timeout=180)
                 pwd = user_data.get('pass_value')
                 
@@ -61,7 +56,7 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
                 await page.wait_for_load_state("networkidle")
                 
             except asyncio.TimeoutError:
-                await bot.send_message(chat_id, "⚠️ **تجمد في مرحلة password لأكثر من 3 دقائق سيتم تخطي دورك.**")
+                await bot.send_message(chat_id, "⚠️ تجمد في مرحلة password لأكثر من 3 دقائق سيتم تخطي دورك.")
                 return {"error": "Timeout password"}
 
         await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 2) ✅")
@@ -70,8 +65,7 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
         await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 3) ✅ (Project: {project_id})")
         try:
             await page.wait_for_url("**/home/dashboard**", timeout=45000)
-        except: 
-            pass
+        except: pass
 
         authuser = parse_qs(urlparse(page.url).query).get('authuser', ['1'])[0]
         
@@ -94,7 +88,7 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
         final_url = await console.step5_get_deployed_url(page)
         domain = extract_domain_from_service_url(final_url)
 
-        await bot.send_message(chat_id, f"🎉 **تم النشر!**\n\n🔗 **الرابط:**\n`{final_url}`")
+        await bot.send_message(chat_id, f"🎉 تم النشر!\n\n🔗 الرابط:\n{final_url}")
 
         return {
             "project_id": project_id,
@@ -104,17 +98,14 @@ async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, use
         }
 
     except Exception as e:
-        # تصوير الشاشة عند حدوث خطأ
         try:
             screenshot_bytes = await page.screenshot(full_page=True)
             await bot.send_photo(
                 chat_id=chat_id, 
                 photo=InputFile(io.BytesIO(screenshot_bytes), filename="error.png"),
-                caption=f"❌ حدث خطأ:\n`{str(e)[:400]}`",
-                parse_mode="Markdown"
+                caption=f"❌ حدث خطأ:\n{str(e)[:400]}"
             )
-        except:
-            pass
+        except: pass
         raise e
     finally:
         await page.close()
