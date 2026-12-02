@@ -1,3 +1,4 @@
+# bot/messages.py
 WELCOME_ADMIN = """
 👋 *مرحباً بك يا ADMIN*
 
