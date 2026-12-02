@@ -21,7 +21,6 @@ async def send_msg(context, chat_id, text):
         pass
 
 async def handle_step_error(page, context, chat_id, step_name, error_msg):
-    """دالة التوقف الفوري وأخذ صورة عند حدوث خطأ"""
     safe_error = str(error_msg)[:300]
     shot_path = f"/tmp/err_{step_name}_{chat_id}.png"
     try:
@@ -33,22 +32,45 @@ async def handle_step_error(page, context, chat_id, step_name, error_msg):
     except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف في {step_name} (تعذر أخذ صورة).")
 
-async def step2_tos_and_country(page):
-    """نفس طريقة GC.py بالحرف لتجاوز شروط الخدمة"""
+async def handle_tos(page):
+    """اكتشاف وإغلاق نافذة شروط الخدمة إذا كانت موجودة"""
+    # 1. التحقق من وجود زر الموافقة
     agree_btn = page.get_by_role("button", name="Agree and continue")
     try:
-        await agree_btn.wait_for(state="visible", timeout=10000)
-        checkboxes = page.get_by_role("checkbox")
-        # الضغط على المربعين كما في كود صديقك
-        await checkboxes.nth(0).click()
-        await asyncio.sleep(1)
-        await checkboxes.nth(1).click()
-        
-        await agree_btn.click()
-        await page.wait_for_load_state("domcontentloaded")
+        if await agree_btn.is_visible(timeout=3000):
+            log.info("⏳ تم اكتشاف نافذة الشروط، جاري الموافقة...")
+            # تحديد مربعات الاختيار
+            checkboxes = page.get_by_role("checkbox")
+            if await checkboxes.count() >= 2:
+                await checkboxes.nth(0).click()
+                await asyncio.sleep(1)
+                await checkboxes.nth(1).click()
+            await agree_btn.click()
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(1000)
+            log.info("✅ تمت الموافقة على الشروط")
+            return True
     except Exception:
-        log.info("رسالة الشروط لم تظهر، تم التخطي تلقائياً.")
         pass
+    
+    # 2. إذا لم يظهر الزر، قد تكون النافذة موجودة لكن الزر ليس ظاهراً
+    # نحاول إزالة أي عناصر حاجبة (modal overlay) عبر JavaScript
+    try:
+        await page.evaluate("""
+            () => {
+                // إزالة أي نوافذ منبثقة من نوع mat-dialog
+                document.querySelectorAll('mat-dialog-container, .cdk-overlay-backdrop, .cdk-overlay-container').forEach(el => {
+                    if (el.style.display !== 'none') {
+                        el.style.display = 'none';
+                    }
+                });
+            }
+        """)
+        await page.wait_for_timeout(500)
+    except Exception:
+        pass
+    
+    return False
 
 async def run_sso_flow(update, context, sso_url, image):
     chat_id = update.effective_chat.id
@@ -67,25 +89,19 @@ async def run_sso_flow(update, context, sso_url, image):
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
 
-        # ⏳ نظام الانتظار الذكي: ننتظر حتى يتم تسجيل الدخول التلقائي أو تظهر مشكلة
+        # ⏳ نظام الانتظار الذكي (كما هو)
         logged_in = False
-        for _ in range(30): # الانتظار لمدة 30 ثانية كحد أقصى
+        for _ in range(30):
             await asyncio.sleep(1)
-            
-            # إذا وصلنا للوحة تحكم جوجل، إذن نجح الدخول
             if "console.cloud.google.com" in page.url:
                 logged_in = True
                 break
-                
-            # التحقق من الحساب المحذوف
             try:
                 body_text = await page.locator("body").inner_text()
                 if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
                     await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
                     return
             except: pass
-            
-            # التحقق مما إذا كان يطلب كلمة سر
             if "accounts.google.com" in page.url:
                 try:
                     if await page.locator("input[type='password']").is_visible():
@@ -103,63 +119,70 @@ async def run_sso_flow(update, context, sso_url, image):
                 except: pass
 
         if not logged_in:
-            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد. قد يكون التوكن منتهي الصلاحية.")
+            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد.")
             return
 
         await send_msg(context, chat_id, "2 ✅")
         
-        # 3) معلومات المشروع
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
         await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
         
-        # 4) تجاوز الشروط (مدمجة هنا كما في كود صديقك)
-        await step2_tos_and_country(page)
-        
-        # 5) تفعيل Cloud Run API
+        # 4) تفعيل Cloud Run API
         await send_msg(context, chat_id, "4) تفعيل Cloud Run API...")
         try:
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded")
             enable_btn = page.get_by_role("button", name="Enable")
             manage_btn = page.get_by_role("button", name="Manage")
-            
             await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
             if await enable_btn.is_visible():
                 await enable_btn.click()
                 await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=60000)
             await send_msg(context, chat_id, "5 ✅ API مفعل")
-        except Exception as e:
+        except Exception:
             await send_msg(context, chat_id, "5 ⚠️ API مؤكد، متابعة...")
             
         # 6) فتح Cloud Run
         await send_msg(context, chat_id, "6) فتح Cloud Run...")
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(5000)
+        await page.wait_for_timeout(3000) # انتظار قصير
+        
+        # 🔥 إغلاق نافذة الشروط إذا ظهرت (هذا هو الإصلاح الرئيسي)
+        await handle_tos(page)
+        
         await send_msg(context, chat_id, "7 ✅")
         
         # 8) تعبئة الحقول
         await send_msg(context, chat_id, "8) تعبئة الحقول...")
         try:
-            label = page.get_by_text("Container Image URL").first
-            await label.click()
+            # 🔥 البحث عن حقل الإدخال مباشرة بدلاً من label
+            input_field = page.locator('input[placeholder*="Container Image"], input[type="text"]').first
+            await input_field.wait_for(state="visible", timeout=10000)
+            await input_field.click()
             await page.wait_for_timeout(500)
             await page.keyboard.type(image, delay=50)
+            await page.wait_for_timeout(1000)
         except Exception as e:
-            await handle_step_error(page, context, chat_id, "تعبئة الحقول", e)
-            return
+            # محاولة احتياطية: استخدام force=True
+            try:
+                input_field = page.locator('input[type="text"]').first
+                await input_field.click(force=True, timeout=5000)
+                await page.keyboard.type(image, delay=50)
+            except Exception as e2:
+                await handle_step_error(page, context, chat_id, "تعبئة الحقول", e2)
+                return
             
-        await page.wait_for_timeout(3000)
+        await page.wait_for_timeout(2000)
         await send_msg(context, chat_id, "9 ✅")
         
         # 10) Create الخدمة
         await send_msg(context, chat_id, "10) Create الخدمة...")
         try:
-            # التحقق من الشروط مرة أخرى قبل الإنشاء (كما في صورتك السابقة)
-            if await page.get_by_role("button", name="Agree and continue").is_visible(timeout=2000):
-                await step2_tos_and_country(page)
-
+            # 🔥 إغلاق أي نافذة شروط متبقية قبل الإنشاء
+            await handle_tos(page)
+            
             await page.get_by_role("radio", name="Allow public access").click()
             await page.get_by_role("radio", name="Instance-based").click()
             try: await page.get_by_role("button", name="Hide").click(timeout=2000)
@@ -180,7 +203,6 @@ async def run_sso_flow(update, context, sso_url, image):
             final_url = await link_locator.get_attribute("href")
             domain = urlparse(final_url).netloc if final_url else final_url.replace("https://", "").split("/")[0]
             
-            # إرسال الرسالة النهائية (رابط run.app + رابط VLESS)
             vless_link = VLESS_TEMPLATE.format(domain=domain)
             success_msg = (
                 f"🎉 تم النشر!\n\n"
