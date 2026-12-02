@@ -33,21 +33,22 @@ async def handle_step_error(page, context, chat_id, step_name, error_msg):
     except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف في {step_name} (تعذر أخذ صورة).")
 
-async def handle_tos(page):
-    """نفس طريقة GC.py لتجاوز شروط الخدمة"""
+async def step2_tos_and_country(page):
+    """نفس طريقة GC.py بالحرف لتجاوز شروط الخدمة"""
     agree_btn = page.get_by_role("button", name="Agree and continue")
     try:
-        # ننتظر الزر لمدة 5 ثواني فقط، إذا ظهر نضغط عليه
-        await agree_btn.wait_for(state="visible", timeout=5000)
+        await agree_btn.wait_for(state="visible", timeout=10000)
         checkboxes = page.get_by_role("checkbox")
-        if await checkboxes.count() >= 2:
-            await checkboxes.nth(0).click()
-            await asyncio.sleep(1)
-            await checkboxes.nth(1).click()
-            await agree_btn.click()
-            await page.wait_for_load_state("domcontentloaded")
+        # الضغط على المربعين كما في كود صديقك
+        await checkboxes.nth(0).click()
+        await asyncio.sleep(1)
+        await checkboxes.nth(1).click()
+        
+        await agree_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
     except Exception:
-        pass # إذا لم تظهر الشروط، نكمل عادي
+        log.info("رسالة الشروط لم تظهر، تم التخطي تلقائياً.")
+        pass
 
 async def run_sso_flow(update, context, sso_url, image):
     chat_id = update.effective_chat.id
@@ -65,57 +66,57 @@ async def run_sso_flow(update, context, sso_url, image):
         # 1) فتح الرابط
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        
-        # التعامل مع كلمة السر
-        if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
-            if "password=" in sso_url.lower() or "token=" in sso_url.lower():
-                await handle_step_error(page, context, chat_id, "الدخول", "التوكن أو كلمة السر غير صالحة.")
-                return
-            else:
-                shot_path = f"/tmp/password_{chat_id}.png"
-                await page.screenshot(path=shot_path)
-                await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-                context.user_data['waiting_for_password'] = True
-                context.user_data['pending_sso_url'] = sso_url
-                context.user_data['password_screenshot'] = shot_path
-                return
 
-        # طريقة صديقك في الخطوة الأولى
-        await page.wait_for_load_state("networkidle")
-        await page.wait_for_timeout(2000)    
-        await page.keyboard.press("Enter")
-        try:
-            btn = page.locator("text='I understand'")
-            if await btn.is_visible(timeout=3000):
-                await btn.click()
-        except: pass
+        # ⏳ نظام الانتظار الذكي: ننتظر حتى يتم تسجيل الدخول التلقائي أو تظهر مشكلة
+        logged_in = False
+        for _ in range(30): # الانتظار لمدة 30 ثانية كحد أقصى
+            await asyncio.sleep(1)
+            
+            # إذا وصلنا للوحة تحكم جوجل، إذن نجح الدخول
+            if "console.cloud.google.com" in page.url:
+                logged_in = True
+                break
+                
+            # التحقق من الحساب المحذوف
+            try:
+                body_text = await page.locator("body").inner_text()
+                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
+                    await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
+                    return
+            except: pass
+            
+            # التحقق مما إذا كان يطلب كلمة سر
+            if "accounts.google.com" in page.url:
+                try:
+                    if await page.locator("input[type='password']").is_visible():
+                        if "password=" in sso_url.lower() or "token=" in sso_url.lower():
+                            await handle_step_error(page, context, chat_id, "الدخول", "التوكن أو كلمة السر غير صالحة.")
+                            return
+                        else:
+                            shot_path = f"/tmp/password_{chat_id}.png"
+                            await page.screenshot(path=shot_path)
+                            await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
+                            context.user_data['waiting_for_password'] = True
+                            context.user_data['pending_sso_url'] = sso_url
+                            context.user_data['password_screenshot'] = shot_path
+                            return
+                except: pass
 
-        # التحقق من الحساب المحذوف
-        try:
-            body_text = await page.locator("body").inner_text()
-            if "Account deleted" in body_text:
-                await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
-                return
-        except: pass
+        if not logged_in:
+            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد. قد يكون التوكن منتهي الصلاحية.")
+            return
 
         await send_msg(context, chat_id, "2 ✅")
         
-        # انتظار الداشبورد
-        try:
-            await page.wait_for_url("**/home/dashboard**", timeout=45000)
-        except Exception as e:
-            await handle_step_error(page, context, chat_id, "انتظار الداشبورد", e)
-            return
-            
+        # 3) معلومات المشروع
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
-        
         await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
         
-        # شروط الخدمة (يتم استدعاؤها هنا كما في GC.py)
-        await handle_tos(page)
+        # 4) تجاوز الشروط (مدمجة هنا كما في كود صديقك)
+        await step2_tos_and_country(page)
         
-        # 4) تفعيل Cloud Run API
+        # 5) تفعيل Cloud Run API
         await send_msg(context, chat_id, "4) تفعيل Cloud Run API...")
         try:
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
@@ -135,7 +136,7 @@ async def run_sso_flow(update, context, sso_url, image):
         await send_msg(context, chat_id, "6) فتح Cloud Run...")
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(5000) # وقت تحميل الصفحة
+        await page.wait_for_timeout(5000)
         await send_msg(context, chat_id, "7 ✅")
         
         # 8) تعبئة الحقول
@@ -155,9 +156,9 @@ async def run_sso_flow(update, context, sso_url, image):
         # 10) Create الخدمة
         await send_msg(context, chat_id, "10) Create الخدمة...")
         try:
-            # في بعض الأحيان تظهر شروط الخدمة مرة أخرى قبل الإنشاء، صديقك لا يهتم بها هنا ولكننا نتأكد
+            # التحقق من الشروط مرة أخرى قبل الإنشاء (كما في صورتك السابقة)
             if await page.get_by_role("button", name="Agree and continue").is_visible(timeout=2000):
-                await handle_tos(page)
+                await step2_tos_and_country(page)
 
             await page.get_by_role("radio", name="Allow public access").click()
             await page.get_by_role("radio", name="Instance-based").click()
