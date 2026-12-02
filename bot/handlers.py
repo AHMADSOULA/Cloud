@@ -7,13 +7,12 @@ import os
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from bot import messages
-from bot.keyboards import main_menu, admin_menu, ssh_countries_menu
+from bot.keyboards import main_menu, admin_menu
 from database import db
 from utils.helpers import extract_urls
 from utils.logger import get_logger
 from utils.error_reporter import notify_admin
 from config import config
-from automation.browser import StealthBrowser
 from automation.sso_flow import run_sso_flow
 
 log = get_logger("Handlers")
@@ -51,7 +50,7 @@ def build_darktunnel_uri_with_host(base_uri: str, new_host: str) -> str:
                     stack.extend(v for v in cur if isinstance(v, (dict, list)))
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
-    except Exception as e:
+    except Exception:
         return None
 
 def is_admin(user_id: int) -> bool:
@@ -100,13 +99,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not urls: return
         
     sso_url = urls[0]
-    
-    if "password=" not in sso_url.lower():
-        context.user_data['pending_sso_url'] = sso_url
-        context.user_data['waiting_for_password'] = True
-        await update.message.reply_text("🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-        return
-        
+    await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ الآن...")
     await process_cloud_run(update, context, sso_url)
 
 async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -115,178 +108,28 @@ async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     password = update.message.text.strip()
     sso_url = context.user_data.get('pending_sso_url')
+    shot_path = context.user_data.get('password_screenshot')
     
     context.user_data['waiting_for_password'] = False
     context.user_data.pop('pending_sso_url', None)
+    context.user_data.pop('password_screenshot', None)
     
+    if shot_path and os.path.exists(shot_path):
+        try: os.remove(shot_path)
+        except: pass
+        
     if "password=" not in sso_url.lower():
         if "?" in sso_url:
             sso_url += f"&password={password}"
         else:
             sso_url += f"?password={password}"
             
+    await update.message.reply_text("✅ تم استلام كلمة السر. جاري التنفيذ...")
     await process_cloud_run(update, context, sso_url)
     return True
 
 async def process_cloud_run(update: Update, context: ContextTypes.DEFAULT_TYPE, sso_url: str):
-    user = update.effective_user
-    msg = await update.message.reply_text("⏳ 𝙡𝙚𝙩 𝙢𝙚 𝙨𝙚𝙚 𝙬𝙝𝙖𝙩 𝙄 𝙘𝙖𝙣 𝙙𝙤...")
-    
-    browser = StealthBrowser()
-    
-    try:
-        ctx = await browser.start()
-        result = await run_sso_flow(ctx, sso_url, image=config.DEFAULT_IMAGE, sender=msg, user_tag=user.username)
-        
-        if not result.get("success"):
-            shot = result.get("screenshot")
-            err_msg = result.get("error_msg", "خطأ غير معروف")
-            
-            if shot and os.path.exists(shot):
-                with open(shot, "rb") as f:
-                    await update.message.reply_photo(
-                        photo=f, 
-                        caption=f"❌ توقف التنفيذ بسبب خطأ:\n{err_msg[:800]}"
-                    )
-                try: os.remove(shot)
-                except: pass
-            else:
-                await msg.edit_text(f"❌ توقف التنفيذ بسبب خطأ:\n{err_msg[:800]}")
-            return
-
-        domain = result.get("domain")
-        
-        await msg.edit_text(
-            f"✅ **𝙃𝙚𝙧𝙚 𝙮𝙤𝙪 𝙜𝙤 𝙗𝙧𝙤**\n\n"
-            f" 𝙙𝙤𝙢𝙖𝙞𝙣 :\n https://{domain}"
-        )
-        
-        for dark in DARK_FILES:
-            uri = build_darktunnel_uri_with_host(dark["uri"], domain)
-            if uri:
-                filename = f"{dark['name']}_{domain}.dark"
-                bio = io.BytesIO(uri.encode())
-                bio.name = filename
-                await context.bot.send_document(chat_id=update.effective_chat.id, document=bio, filename=filename)
-        
-    except Exception as e:
-        log.exception("process_cloud_run failed")
-        await notify_admin(context.application, "فشل تنفيذ رابط Cloud Run", exc=e)
-        try:
-            await msg.edit_text(f"❌ خطأ: {str(e)[:500]}\nتم إرسال تفاصيل الخطأ للمسؤول.")
-        except Exception:
-            pass
-    finally:
-        await browser.close()
-
-# ═══════════════════════════════════════════
-# SSH WebSocket
-# ═══════════════════════════════════════════
-
-async def handle_ssh(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    log.info("🔐 SSH WebSocket clicked")
-    query = update.callback_query
-    user = update.effective_user
-    
-    if not await db.has_access(user.id):
-        await query.message.reply_text("🔒 ما عندكش صلاحية.")
-        return
-
-    msg = await context.bot.send_message(chat_id=query.message.chat_id, text="⏳ انتظر...")
-    
-    try:
-        from automation.sshs8 import SSHS8, KNOWN_COUNTRIES
-    except Exception as e:
-        await msg.edit_text(f"❌ خطأ: {e}")
-        return
-
-    browser = StealthBrowser()
-    try:
-        ctx = await browser.start()
-        ssh = SSHS8(ctx, sender=None, user_tag=user.username or user.first_name)
-
-        countries = await ssh.open_ssh_websocket()
-        if not countries:
-            countries = KNOWN_COUNTRIES
-
-        context.user_data["ssh_countries"] = countries
-        context.user_data["ssh_obj"] = ssh
-        context.user_data["ssh_browser"] = browser
-
-        kb = ssh_countries_menu(countries)
-        try:
-            await msg.edit_text("🌍 *اختر الدولة:*", parse_mode="Markdown", reply_markup=kb)
-        except Exception:
-            pass
-    except Exception as e:
-        log.exception("SSH WebSocket browser flow failed")
-        await notify_admin(context.application, "فشل تشغيل SSH WebSocket", exc=e)
-        try:
-            await msg.edit_text(f"❌ فشل: {str(e)[:300]}\nتم إرسال تفاصيل الخطأ للمسؤول.")
-        except Exception:
-            pass
-        try: await browser.close()
-        except: pass
-
-async def ssh_country_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user = update.effective_user
-    idx = int(query.data.split(":")[1])
-
-    countries = context.user_data.get("ssh_countries", [])
-    ssh = context.user_data.get("ssh_obj")
-    browser = context.user_data.get("ssh_browser")
-
-    if not ssh or idx >= len(countries):
-        await query.message.reply_text("❌ انتهت الجلسة.")
-        return
-
-    country = countries[idx]
-    await query.message.edit_text(f"⏳ جاري إنشاء حساب {country}...")
-
-    try:
-        result = await ssh.create_account(country)
-        if not result.get("success"):
-            await query.message.edit_text("❌ فشل إنشاء الحساب.")
-            return
-
-        host = result.get("host")
-        username = result.get("username")
-        password = result.get("password")
-
-        from automation.vmess import build_ssh_dark
-        new_uri = build_ssh_dark(host, username, password, kind="youtube")
-
-        if not new_uri:
-            await query.message.edit_text("❌ فشل بناء ملف dark.")
-            return
-
-        bio = io.BytesIO(new_uri.encode("utf-8"))
-        bio.name = f"SSH_{country}.dark"
-        bio.seek(0)
-
-        await context.bot.send_document(
-            chat_id=query.message.chat_id,
-            document=bio,
-            filename=bio.name,
-            caption=f"✅ SSH Account\n🌍 {country}\n🖥️ Host: {host or '-'}\n🔌 Port: 22\n👤 User: {username}\n🔑 Pass: {password}"
-        )
-
-        context.user_data.pop("ssh_countries", None)
-        context.user_data.pop("ssh_obj", None)
-        context.user_data.pop("ssh_browser", None)
-
-        try: await ssh.close()
-        except: pass
-        try: await browser.close()
-        except: pass
-
-        await query.message.delete()
-    except Exception as e:
-        log.exception("SSH country account creation failed")
-        await notify_admin(context.application, "فشل إنشاء حساب SSH", exc=e)
-        await query.message.reply_text(f"❌ فشل: {str(e)[:300]}\nتم إرسال تفاصيل الخطأ للمسؤول.")
+    await run_sso_flow(update, context, sso_url, config.DEFAULT_IMAGE)
 
 # ═══════════════════════════════════════════
 # ADMIN
@@ -298,11 +141,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     data = query.data
 
-    if data == "ssh_ws":
-        await handle_ssh(update, context)
-    elif data.startswith("ssh_country:"):
-        await ssh_country_handler(update, context)
-    elif data == "back_main":
+    if data == "back_main":
         if is_admin(user.id):
             await query.message.edit_text(messages.WELCOME_ADMIN, parse_mode="Markdown", reply_markup=main_menu(True))
     elif data.startswith("admin") and not is_admin(user.id):
