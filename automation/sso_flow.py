@@ -21,6 +21,7 @@ async def send_msg(context, chat_id, text):
         pass
 
 async def handle_step_error(page, context, chat_id, step_name, error_msg):
+    """دالة التوقف الفوري وأخذ صورة عند حدوث خطأ"""
     safe_error = str(error_msg)[:300]
     shot_path = f"/tmp/err_{step_name}_{chat_id}.png"
     try:
@@ -34,12 +35,10 @@ async def handle_step_error(page, context, chat_id, step_name, error_msg):
 
 async def handle_tos(page):
     """اكتشاف وإغلاق نافذة شروط الخدمة إذا كانت موجودة"""
-    # 1. التحقق من وجود زر الموافقة
     agree_btn = page.get_by_role("button", name="Agree and continue")
     try:
         if await agree_btn.is_visible(timeout=3000):
             log.info("⏳ تم اكتشاف نافذة الشروط، جاري الموافقة...")
-            # تحديد مربعات الاختيار
             checkboxes = page.get_by_role("checkbox")
             if await checkboxes.count() >= 2:
                 await checkboxes.nth(0).click()
@@ -53,12 +52,10 @@ async def handle_tos(page):
     except Exception:
         pass
     
-    # 2. إذا لم يظهر الزر، قد تكون النافذة موجودة لكن الزر ليس ظاهراً
-    # نحاول إزالة أي عناصر حاجبة (modal overlay) عبر JavaScript
+    # إزالة أي نوافذ منبثقة حاجبة عبر JavaScript في حال ظهرت
     try:
         await page.evaluate("""
             () => {
-                // إزالة أي نوافذ منبثقة من نوع mat-dialog
                 document.querySelectorAll('mat-dialog-container, .cdk-overlay-backdrop, .cdk-overlay-container').forEach(el => {
                     if (el.style.display !== 'none') {
                         el.style.display = 'none';
@@ -71,6 +68,57 @@ async def handle_tos(page):
         pass
     
     return False
+
+async def fill_container_image_url(page, image):
+    """تعبئة حقل رابط الصورة باستخدام محددات دقيقة لتجنب حقول CPU المخفية"""
+    # 1. عبر aria-label
+    try:
+        locator = page.locator('input[aria-label="Container Image URL"]')
+        await locator.wait_for(state="visible", timeout=5000)
+        await locator.fill(image)
+        return True
+    except Exception:
+        pass
+    
+    # 2. عبر get_by_label
+    try:
+        locator = page.get_by_label("Container Image URL", exact=False)
+        await locator.wait_for(state="visible", timeout=5000)
+        await locator.fill(image)
+        return True
+    except Exception:
+        pass
+    
+    # 3. عبر formcontrolname
+    for control_name in ["imageUrl", "imageName", "containerImage"]:
+        try:
+            locator = page.locator(f'input[formcontrolname="{control_name}"]')
+            if await locator.count() > 0:
+                await locator.wait_for(state="visible", timeout=3000)
+                await locator.fill(image)
+                return True
+        except Exception:
+            continue
+    
+    # 4. عبر mat-form-field
+    try:
+        locator = page.locator('mat-form-field', has_text="Container Image URL").locator('input')
+        await locator.wait_for(state="visible", timeout=5000)
+        await locator.fill(image)
+        return True
+    except Exception:
+        pass
+    
+    # 5. عبر get_by_placeholder
+    try:
+        locator = page.get_by_placeholder("Container Image URL", exact=False)
+        await locator.wait_for(state="visible", timeout=3000)
+        await locator.fill(image)
+        return True
+    except Exception:
+        pass
+    
+    raise Exception("لم يتم العثور على حقل إدخال رابط الصورة بأي من الطرق المتاحة.")
 
 async def run_sso_flow(update, context, sso_url, image):
     chat_id = update.effective_chat.id
@@ -89,19 +137,22 @@ async def run_sso_flow(update, context, sso_url, image):
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
 
-        # ⏳ نظام الانتظار الذكي (كما هو)
+        # ⏳ نظام الانتظار الذكي: ننتظر حتى يتم تسجيل الدخول التلقائي أو تظهر مشكلة
         logged_in = False
-        for _ in range(30):
+        for _ in range(30): # الانتظار لمدة 30 ثانية كحد أقصى
             await asyncio.sleep(1)
+            
             if "console.cloud.google.com" in page.url:
                 logged_in = True
                 break
+                
             try:
                 body_text = await page.locator("body").inner_text()
                 if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
                     await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
                     return
             except: pass
+            
             if "accounts.google.com" in page.url:
                 try:
                     if await page.locator("input[type='password']").is_visible():
@@ -119,11 +170,12 @@ async def run_sso_flow(update, context, sso_url, image):
                 except: pass
 
         if not logged_in:
-            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد.")
+            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد. قد يكون التوكن منتهي الصلاحية.")
             return
 
         await send_msg(context, chat_id, "2 ✅")
         
+        # 3) معلومات المشروع
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
         await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
@@ -135,6 +187,7 @@ async def run_sso_flow(update, context, sso_url, image):
             await page.goto(api_url, wait_until="domcontentloaded")
             enable_btn = page.get_by_role("button", name="Enable")
             manage_btn = page.get_by_role("button", name="Manage")
+            
             await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
             if await enable_btn.is_visible():
                 await enable_btn.click()
@@ -147,32 +200,20 @@ async def run_sso_flow(update, context, sso_url, image):
         await send_msg(context, chat_id, "6) فتح Cloud Run...")
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000) # انتظار قصير
+        await page.wait_for_timeout(3000)
         
-        # 🔥 إغلاق نافذة الشروط إذا ظهرت (هذا هو الإصلاح الرئيسي)
+        # إغلاق نافذة الشروط إذا ظهرت
         await handle_tos(page)
-        
         await send_msg(context, chat_id, "7 ✅")
         
         # 8) تعبئة الحقول
         await send_msg(context, chat_id, "8) تعبئة الحقول...")
         try:
-            # 🔥 البحث عن حقل الإدخال مباشرة بدلاً من label
-            input_field = page.locator('input[placeholder*="Container Image"], input[type="text"]').first
-            await input_field.wait_for(state="visible", timeout=10000)
-            await input_field.click()
-            await page.wait_for_timeout(500)
-            await page.keyboard.type(image, delay=50)
+            await fill_container_image_url(page, image)
             await page.wait_for_timeout(1000)
         except Exception as e:
-            # محاولة احتياطية: استخدام force=True
-            try:
-                input_field = page.locator('input[type="text"]').first
-                await input_field.click(force=True, timeout=5000)
-                await page.keyboard.type(image, delay=50)
-            except Exception as e2:
-                await handle_step_error(page, context, chat_id, "تعبئة الحقول", e2)
-                return
+            await handle_step_error(page, context, chat_id, "تعبئة الحقول", e)
+            return
             
         await page.wait_for_timeout(2000)
         await send_msg(context, chat_id, "9 ✅")
@@ -180,8 +221,7 @@ async def run_sso_flow(update, context, sso_url, image):
         # 10) Create الخدمة
         await send_msg(context, chat_id, "10) Create الخدمة...")
         try:
-            # 🔥 إغلاق أي نافذة شروط متبقية قبل الإنشاء
-            await handle_tos(page)
+            await handle_tos(page) # تأكيد إضافي قبل الإنشاء
             
             await page.get_by_role("radio", name="Allow public access").click()
             await page.get_by_role("radio", name="Instance-based").click()
@@ -203,6 +243,7 @@ async def run_sso_flow(update, context, sso_url, image):
             final_url = await link_locator.get_attribute("href")
             domain = urlparse(final_url).netloc if final_url else final_url.replace("https://", "").split("/")[0]
             
+            # إرسال الرسالة النهائية (رابط run.app + رابط VLESS)
             vless_link = VLESS_TEMPLATE.format(domain=domain)
             success_msg = (
                 f"🎉 تم النشر!\n\n"
