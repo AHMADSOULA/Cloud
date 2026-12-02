@@ -99,6 +99,15 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not urls: return
         
     sso_url = urls[0]
+    
+    # 🔍 التحقق الدقيق: هل الرابط يحتوي على password أو token؟
+    # إذا كان يحتوي على أياً منهما، لا نطلب كلمة سر ونكمل مباشرة
+    if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
+        context.user_data['pending_sso_url'] = sso_url
+        context.user_data['waiting_for_password'] = True
+        await update.message.reply_text("🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
+        return
+        
     await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ الآن...")
     await process_cloud_run(update, context, sso_url)
 
@@ -118,6 +127,7 @@ async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try: os.remove(shot_path)
         except: pass
         
+    # إضافة الباسوورد للرابط
     if "password=" not in sso_url.lower():
         if "?" in sso_url:
             sso_url += f"&password={password}"
