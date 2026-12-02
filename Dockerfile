@@ -1,14 +1,21 @@
-# استخدام صورة Playwright الرسمية (تحتوي على كل مكتبات النظام)
-FROM mcr.microsoft.com/playwright:v1.48.0-noble
+FROM mcr.microsoft.com/playwright/python:v1.48.0-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=UTC
+ENV HEADLESS=true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    net-tools tzdata \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# نسخ وتثبيت مكتبات بايثون
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# نسخ باقي ملفات البوت
+RUN playwright install chromium
+RUN playwright install-deps chromium
+
 COPY . .
 
-# تشغيل البوت
 CMD ["python", "main.py"]
