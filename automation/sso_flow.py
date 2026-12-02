@@ -45,21 +45,47 @@ async def run_sso_flow(update, context, sso_url, image):
         # 1) فتح رابط الطالب
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        
-        # التحقق من وجود صفحة كلمة السر
+
+        # ⏳ نعطي جوجل وقتاً للتحويل التلقائي إذا كان الرابط يحتوي على توكن أو باسوورد
+        if "token=" in sso_url.lower() or "password=" in sso_url.lower():
+            try:
+                # ننتظر حتى يختفي رابط تسجيل الدخول
+                await page.wait_for_url(lambda url: "accounts.google.com" not in url, timeout=15000)
+            except:
+                pass # إذا انتهى الوقت ولم يحول، سنفحص الصفحة أدناه
+
+        # التحقق مما إذا كنا عالقين في صفحة كلمة السر
+        is_password_page = False
         if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
-            shot_path = f"/tmp/password_{chat_id}.png"
-            await page.screenshot(path=shot_path)
-            await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-            
-            context.user_data['waiting_for_password'] = True
-            context.user_data['pending_sso_url'] = sso_url
-            context.user_data['password_screenshot'] = shot_path
-            
-            # تشغيل مؤقت الـ 3 دقائق
-            asyncio.create_task(password_timeout(update, context, chat_id, shot_path))
-            return
-            
+            try:
+                if await page.locator("input[type='password']").is_visible(timeout=2000):
+                    is_password_page = True
+            except:
+                pass
+        
+        if is_password_page:
+            # هل الرابط يحتوي أصلاً على توكن أو باسوورد؟
+            if "password=" in sso_url.lower() or "token=" in sso_url.lower():
+                # نعم، لكنه لم ينجح (توكن خاطئ أو منتهي)
+                # لا نطلب كلمة السر مرة أخرى لتجنب الحلقة المفرغة
+                shot_path = f"/tmp/fail_login_{chat_id}.png"
+                await page.screenshot(path=shot_path)
+                await send_msg(context, chat_id, "⚠️ تجمد في مرحلة الدخول. التوكن أو كلمة السر الموجودة في الرابط غير صالحة.\nسيتم تخطي دورك.")
+                with open(shot_path, "rb") as f:
+                    await context.bot.send_photo(chat_id=chat_id, photo=f)
+                if os.path.exists(shot_path): os.remove(shot_path)
+                return
+            else:
+                # لا يوجد توكن، نطلبها (هذا الاحتمال نادر جداً الآن)
+                shot_path = f"/tmp/password_{chat_id}.png"
+                await page.screenshot(path=shot_path)
+                await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
+                context.user_data['waiting_for_password'] = True
+                context.user_data['pending_sso_url'] = sso_url
+                context.user_data['password_screenshot'] = shot_path
+                asyncio.create_task(password_timeout(update, context, chat_id, shot_path))
+                return
+                
         # التحقق من الحساب المحذوف
         try:
             body_text = await page.locator("body").inner_text()
