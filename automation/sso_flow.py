@@ -1,16 +1,24 @@
+"""
+automation/sso_flow.py
+- رسالة وحدة كتبدل مع الخطوات
+- سريع وما كياكلش الرام بزاف
+- كيكتشف إلا رجع لصفحة تسجيل الدخول (Sign in) وكيرجع account_deleted
+"""
 import re
-import io
 import asyncio
+import os
 from urllib.parse import urlparse, parse_qs
-from telegram import InputFile
+
 from automation.console import CloudConsole
 from utils.logger import get_logger
 
 log = get_logger("SSOFlow")
 
+
 def extract_project_id(url: str) -> str:
     m = re.search(r'(qwiklabs-gcp-[\w-]+)', url or "")
     return m.group(1) if m else None
+
 
 def extract_domain_from_service_url(service_url: str) -> str:
     s = (service_url or "").strip()
@@ -18,94 +26,214 @@ def extract_domain_from_service_url(service_url: str) -> str:
         return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
 
-async def run_sso_flow(context, sso_url: str, image: str, bot, chat_id: int, user_data: dict, user_tag="@user") -> dict:
+
+def extract_authuser(page_url: str) -> str:
+    try:
+        qs = parse_qs(urlparse(page_url).query)
+        return qs.get('authuser', ['1'])[0]
+    except Exception:
+        return '1'
+
+
+def extract_email_from_url(url: str) -> str:
+    try:
+        m = re.search(r'Email%3D([^%&]+%40qwiklabs\.net)', url or "")
+        if m:
+            from urllib.parse import unquote
+            return unquote(m.group(1))
+        m = re.search(r'Email=([^&\s#]+@qwiklabs\.net)', url or "")
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _has_password(url: str) -> bool:
+    return "password=" in (url or "").lower()
+
+
+async def _is_dashboard(page) -> bool:
+    try:
+        return await page.evaluate("""
+            () => {
+                const url = window.location.href.toLowerCase();
+                if (url.includes('console.cloud.google.com') &&
+                    !url.includes('signin') &&
+                    !url.includes('accounts.google.com')) {
+                    const body = (document.body.innerText || '').toLowerCase();
+                    if (body.includes('sign in') && body.includes('google account')) return false;
+                    return true;
+                }
+                return false;
+            }
+        """)
+    except Exception:
+        return False
+
+
+async def _is_blocked(page) -> str:
+    try:
+        return await page.evaluate("""
+            () => {
+                const url = window.location.href.toLowerCase();
+                const body = (document.body.innerText || '').toLowerCase();
+
+                // Sign-in or a loading page does not prove the account was deleted.
+                // Only return account_deleted when Google explicitly says the account is closed/deleted.
+
+                // Detect account deleted/closed only from explicit page text.
+                if (body.includes('account deleted') || 
+                    body.includes('account has been deleted') || 
+                    body.includes('account is closed') ||
+                    body.includes('تم حذف الحساب') ||
+                    body.includes('تم إغلاق الحساب')) {
+                    return 'account_deleted';
+                }
+
+                return null;
+            }
+        """)
+    except Exception:
+        return None
+
+
+async def run_sso_flow(context, sso_url: str, image: str, sender=None, user_tag="@user") -> dict:
     project_id = extract_project_id(sso_url)
     if not project_id:
         raise RuntimeError("❌ Project ID ماكانش في الرابط.")
 
-    log.info(f"🚀 SSO flow — project={project_id}")
-    console = CloudConsole(context, user_tag=user_tag)
+    if _has_password(sso_url):
+        region = "us-central1"
+        flag = "🇺🇸"
+    else:
+        region = "europe-west1"
+        flag = "🇧🇪"
 
-    await bot.send_message(chat_id, "☁️ GC.Run\n✅ تم استلام الرابط. جاري التنفيذ الآن...")
-    await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 1) فتح رابط الطالب...")
+    log.info(f"🚀 SSO — project={project_id}")
+    console = CloudConsole(context, sender=None, user_tag=user_tag)
 
     page = await context.new_page()
-    try:
-        await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        await asyncio.sleep(2)
 
-        # 🔐 فحص كلمة السر
-        if await console.check_for_password(page):
-            screenshot_bytes = await page.screenshot(full_page=True)
-            await bot.send_photo(
-                chat_id=chat_id, 
-                photo=InputFile(io.BytesIO(screenshot_bytes), filename="pass.png"),
-                caption="🔐 مطلوب كلمة السر\n\nأرسل كلمة السر هنا الآن."
-            )
-            
-            user_data['waiting_for_pass'] = True
-            user_data['pass_event'] = asyncio.Event()
-            
+    async def send_step_shot(caption: str):
+        if not sender:
+            return
+        path = f"/tmp/cloud_step_{int(asyncio.get_event_loop().time() * 1000)}.png"
+        try:
+            await page.screenshot(path=path, full_page=False, timeout=20000, animations="disabled")
+            with open(path, "rb") as photo:
+                await sender.reply_photo(photo=photo, caption=caption[:900])
+        except Exception as exc:
+            log.warning("⚠️ screenshot %s: %s", caption, str(exc)[:180])
+        finally:
             try:
-                await asyncio.wait_for(user_data['pass_event'].wait(), timeout=180)
-                pwd = user_data.get('pass_value')
-                
-                pwd_input = page.locator('input[type="password"]')
-                await pwd_input.fill(pwd)
-                await page.keyboard.press("Enter")
-                await page.wait_for_load_state("networkidle")
-                
-            except asyncio.TimeoutError:
-                await bot.send_message(chat_id, "⚠️ تجمد في مرحلة password لأكثر من 3 دقائق سيتم تخطي دورك.")
-                return {"error": "Timeout password"}
+                if os.path.exists(path): os.remove(path)
+            except Exception:
+                pass
 
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 2) ✅")
-        await console.step1_welcome_screen(page)
-        
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 3) ✅ (Project: {project_id})")
+    try:
+        # 1
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [1/6] فتح الرابط")
+            except: pass
+            
         try:
-            await page.wait_for_url("**/home/dashboard**", timeout=45000)
-        except: pass
+            await page.goto(sso_url, wait_until="domcontentloaded", timeout=40000)
+        except Exception:
+            await page.goto(sso_url, wait_until="commit", timeout=40000)
 
-        authuser = parse_qs(urlparse(page.url).query).get('authuser', ['1'])[0]
-        
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 4) تفعيل Cloud Run API...")
-        await console.step2_tos_and_country(page)
-        await console.step3_enable_api(page, project_id, authuser)
-        
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 5) ⚠️ API مؤكد، متابعة...")
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 6) فتح Cloud Run...")
-        
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 7) ✅")
-        await console.step4_create_cloud_run(page, project_id, authuser, image)
-        
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 8) تعبئة الحقول...")
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 9) ✅")
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 10) Create الخدمة...")
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 11) ✅ Create")
-        await bot.send_message(chat_id, f"[@DDarkNetConfigs_1] • 12) انتظار رابط النشر...")
+        await page.wait_for_timeout(1500)
+        await send_step_shot("📸 الخطوة 1/7: فتح رابط الجلسة")
 
-        final_url = await console.step5_get_deployed_url(page)
-        domain = extract_domain_from_service_url(final_url)
+        blocked = await _is_blocked(page)
+        if blocked:
+            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
+            return {"success": False, "error": blocked, "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
 
-        await bot.send_message(chat_id, f"🎉 تم النشر!\n\n🔗 الرابط:\n{final_url}")
-
-        return {
-            "project_id": project_id,
-            "authuser": authuser,
-            "final_url": final_url,
-            "domain": domain,
-        }
-
-    except Exception as e:
+        # 2
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [2/6] شروط الخدمة TOS")
+            except: pass
+            
         try:
-            screenshot_bytes = await page.screenshot(full_page=True)
-            await bot.send_photo(
-                chat_id=chat_id, 
-                photo=InputFile(io.BytesIO(screenshot_bytes), filename="error.png"),
-                caption=f"❌ حدث خطأ:\n{str(e)[:400]}"
-            )
-        except: pass
-        raise e
+            await console.step1_welcome_screen(page)
+        except Exception as exc:
+            log.warning("step1 welcome: %s", str(exc)[:180])
+        await send_step_shot("📸 الخطوة 2/7: صفحة Welcome بعد محاولة النزول والمتابعة")
+        await page.wait_for_timeout(1000)
+
+        # 3
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [3/6] الموافقة Terms")
+            except: pass
+            
+        try:
+            await console.step2_terms_dialog(page)
+        except Exception as exc:
+            log.warning("step2 terms: %s", str(exc)[:180])
+        await send_step_shot("📸 الخطوة 3/7: بعد فحص خطوة الموافقة")
+        await page.wait_for_timeout(1000)
+
+        # 4
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [4/6] انتظار Dashboard")
+            except: pass
+
+        dashboard_ok = False
+        for i in range(15): # قللنا الوقت باش نسرعو
+            await page.wait_for_timeout(1000)
+            blocked = await _is_blocked(page)
+            if blocked:
+                await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
+                return {"success": False, "error": blocked, "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
+
+            if await _is_dashboard(page):
+                dashboard_ok = True
+                break
+
+        if not dashboard_ok:
+            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
+            return {"success": False, "error": "signin", "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
+
+        authuser = extract_authuser(page.url)
+
+        # 5
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [5/6] تفعيل API")
+            except: pass
+            
+        try:
+            await console.step3_enable_api(page, project_id, authuser)
+        except Exception: pass
+
+        # 6
+        if sender:
+            try: await sender.edit_text("⏳ جاري التنفيذ... [6/6] إنشاء Cloud Run")
+            except: pass
+            
+        try:
+            await console.step4_create_cloud_run(page, project_id, authuser, image, region=region)
+        except Exception as e:
+            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
+            return {"success": False, "error": "step4_failed", "message": str(e)[:200], "screenshot": "/tmp/blocked.png"}
+
+        await page.wait_for_timeout(500)
+
+        # 7 - انتظار الرابط
+        try:
+            final_url = await console.step5_get_deployed_url(page)
+            domain = extract_domain_from_service_url(final_url)
+        except Exception as e:
+            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
+            return {"success": False, "error": "step5_failed", "message": str(e)[:200], "screenshot": "/tmp/blocked.png"}
+
     finally:
-        await page.close()
+        try: await page.close()
+        except: pass
+
+    return {
+        "success": True,
+        "final_url": final_url,
+        "domain": domain,
+        "flag": flag,
+    }
