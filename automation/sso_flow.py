@@ -8,27 +8,46 @@ from playwright.async_api import expect
 
 log = get_logger("SSOFlow")
 
+VLESS_TEMPLATE = (
+    "vless://aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000@google.com:443"
+    "?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none"
+    "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
+)
+
 async def send_msg(context, chat_id, text):
     try:
         await context.bot.send_message(chat_id=chat_id, text=text)
     except Exception:
         pass
 
-async def password_timeout(update, context, chat_id, shot_path):
-    await asyncio.sleep(180) # 3 دقائق
-    if context.user_data.get('waiting_for_password'):
-        context.user_data['waiting_for_password'] = False
-        context.user_data.pop('pending_sso_url', None)
-        
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="⚠️ تجمد في مرحلة password لأكثر من 3 دقائق.\nسيتم تخطي دورك."
-        )
-        
-        if os.path.exists(shot_path):
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            os.remove(shot_path)
+async def handle_step_error(page, context, chat_id, step_name, error_msg):
+    """دالة التوقف الفوري وأخذ صورة عند حدوث خطأ"""
+    safe_error = str(error_msg)[:300]
+    shot_path = f"/tmp/err_{step_name}_{chat_id}.png"
+    try:
+        await page.screenshot(path=shot_path, full_page=True)
+        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف التنفيذ في مرحلة: {step_name}\nالسبب: {safe_error}")
+        with open(shot_path, "rb") as f:
+            await context.bot.send_photo(chat_id=chat_id, photo=f)
+        if os.path.exists(shot_path): os.remove(shot_path)
+    except Exception:
+        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف في {step_name} (تعذر أخذ صورة).")
+
+async def handle_tos(page):
+    """نفس طريقة GC.py لتجاوز شروط الخدمة"""
+    agree_btn = page.get_by_role("button", name="Agree and continue")
+    try:
+        # ننتظر الزر لمدة 5 ثواني فقط، إذا ظهر نضغط عليه
+        await agree_btn.wait_for(state="visible", timeout=5000)
+        checkboxes = page.get_by_role("checkbox")
+        if await checkboxes.count() >= 2:
+            await checkboxes.nth(0).click()
+            await asyncio.sleep(1)
+            await checkboxes.nth(1).click()
+            await agree_btn.click()
+            await page.wait_for_load_state("domcontentloaded")
+    except Exception:
+        pass # إذا لم تظهر الشروط، نكمل عادي
 
 async def run_sso_flow(update, context, sso_url, image):
     chat_id = update.effective_chat.id
@@ -37,103 +56,64 @@ async def run_sso_flow(update, context, sso_url, image):
     
     from automation.browser import StealthBrowser
     browser = StealthBrowser()
+    page = None
     
     try:
         ctx = await browser.start()
         page = await ctx.new_page()
         
-        # 1) فتح رابط الطالب
+        # 1) فتح الرابط
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-
-        # ⏳ نعطي جوجل وقتاً للتحويل التلقائي إذا كان الرابط يحتوي على توكن أو باسوورد
-        if "token=" in sso_url.lower() or "password=" in sso_url.lower():
-            try:
-                # ننتظر حتى يختفي رابط تسجيل الدخول
-                await page.wait_for_url(lambda url: "accounts.google.com" not in url, timeout=15000)
-            except:
-                pass # إذا انتهى الوقت ولم يحول، سنفحص الصفحة أدناه
-
-        # التحقق مما إذا كنا عالقين في صفحة كلمة السر
-        is_password_page = False
-        if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
-            try:
-                if await page.locator("input[type='password']").is_visible(timeout=2000):
-                    is_password_page = True
-            except:
-                pass
         
-        if is_password_page:
-            # هل الرابط يحتوي أصلاً على توكن أو باسوورد؟
+        # التعامل مع كلمة السر
+        if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
             if "password=" in sso_url.lower() or "token=" in sso_url.lower():
-                # نعم، لكنه لم ينجح (توكن خاطئ أو منتهي)
-                # لا نطلب كلمة السر مرة أخرى لتجنب الحلقة المفرغة
-                shot_path = f"/tmp/fail_login_{chat_id}.png"
-                await page.screenshot(path=shot_path)
-                await send_msg(context, chat_id, "⚠️ تجمد في مرحلة الدخول. التوكن أو كلمة السر الموجودة في الرابط غير صالحة.\nسيتم تخطي دورك.")
-                with open(shot_path, "rb") as f:
-                    await context.bot.send_photo(chat_id=chat_id, photo=f)
-                if os.path.exists(shot_path): os.remove(shot_path)
+                await handle_step_error(page, context, chat_id, "الدخول", "التوكن أو كلمة السر غير صالحة.")
                 return
             else:
-                # لا يوجد توكن، نطلبها (هذا الاحتمال نادر جداً الآن)
                 shot_path = f"/tmp/password_{chat_id}.png"
                 await page.screenshot(path=shot_path)
                 await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
                 context.user_data['waiting_for_password'] = True
                 context.user_data['pending_sso_url'] = sso_url
                 context.user_data['password_screenshot'] = shot_path
-                asyncio.create_task(password_timeout(update, context, chat_id, shot_path))
                 return
-                
-        # التحقق من الحساب المحذوف
-        try:
-            body_text = await page.locator("body").inner_text()
-        except:
-            body_text = ""
-            
-        if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
-            shot_path = f"/tmp/deleted_{chat_id}.png"
-            await page.screenshot(path=shot_path)
-            await send_msg(context, chat_id, "⚠️ تجمد في مرحلة unknown لأكثر من 3 دقائق.\nسيتم تخطي دورك.")
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            if os.path.exists(shot_path): os.remove(shot_path)
-            return
-            
-        # 2) الخطوة الثانية
-        await send_msg(context, chat_id, "2 ✅")
-        
-        # شروط الخدمة
-        try:
-            await page.wait_for_load_state("networkidle", timeout=10000)
-        except: pass
-        await page.wait_for_timeout(2000)
-        try: await page.keyboard.press("Enter")
-        except: pass
+
+        # طريقة صديقك في الخطوة الأولى
+        await page.wait_for_load_state("networkidle")
+        await page.wait_for_timeout(2000)    
+        await page.keyboard.press("Enter")
         try:
             btn = page.locator("text='I understand'")
             if await btn.is_visible(timeout=3000):
                 await btn.click()
         except: pass
+
+        # التحقق من الحساب المحذوف
+        try:
+            body_text = await page.locator("body").inner_text()
+            if "Account deleted" in body_text:
+                await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
+                return
+        except: pass
+
+        await send_msg(context, chat_id, "2 ✅")
         
         # انتظار الداشبورد
         try:
             await page.wait_for_url("**/home/dashboard**", timeout=45000)
-        except Exception:
-            shot_path = f"/tmp/dash_fail_{chat_id}.png"
-            await page.screenshot(path=shot_path)
-            await send_msg(context, chat_id, f"⚠️ تجمد في مرحلة الدخول.\nسيتم تخطي دورك.")
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            if os.path.exists(shot_path): os.remove(shot_path)
+        except Exception as e:
+            await handle_step_error(page, context, chat_id, "انتظار الداشبورد", e)
             return
             
-        # 3) الخطوة الثالثة
-        await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
-        
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
+        
+        await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
+        
+        # شروط الخدمة (يتم استدعاؤها هنا كما في GC.py)
+        await handle_tos(page)
         
         # 4) تفعيل Cloud Run API
         await send_msg(context, chat_id, "4) تفعيل Cloud Run API...")
@@ -148,14 +128,14 @@ async def run_sso_flow(update, context, sso_url, image):
                 await enable_btn.click()
                 await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=60000)
             await send_msg(context, chat_id, "5 ✅ API مفعل")
-        except Exception:
+        except Exception as e:
             await send_msg(context, chat_id, "5 ⚠️ API مؤكد، متابعة...")
             
         # 6) فتح Cloud Run
         await send_msg(context, chat_id, "6) فتح Cloud Run...")
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(5000)
+        await page.wait_for_timeout(5000) # وقت تحميل الصفحة
         await send_msg(context, chat_id, "7 ✅")
         
         # 8) تعبئة الحقول
@@ -165,14 +145,20 @@ async def run_sso_flow(update, context, sso_url, image):
             await label.click()
             await page.wait_for_timeout(500)
             await page.keyboard.type(image, delay=50)
-        except Exception:
-            pass
+        except Exception as e:
+            await handle_step_error(page, context, chat_id, "تعبئة الحقول", e)
+            return
+            
         await page.wait_for_timeout(3000)
         await send_msg(context, chat_id, "9 ✅")
         
         # 10) Create الخدمة
         await send_msg(context, chat_id, "10) Create الخدمة...")
         try:
+            # في بعض الأحيان تظهر شروط الخدمة مرة أخرى قبل الإنشاء، صديقك لا يهتم بها هنا ولكننا نتأكد
+            if await page.get_by_role("button", name="Agree and continue").is_visible(timeout=2000):
+                await handle_tos(page)
+
             await page.get_by_role("radio", name="Allow public access").click()
             await page.get_by_role("radio", name="Instance-based").click()
             try: await page.get_by_role("button", name="Hide").click(timeout=2000)
@@ -181,8 +167,9 @@ async def run_sso_flow(update, context, sso_url, image):
             await page.wait_for_timeout(1000)
             await page.get_by_role("button", name="Create").click(force=True)
             await send_msg(context, chat_id, "11 ✅ Create")
-        except Exception:
-            pass
+        except Exception as e:
+            await handle_step_error(page, context, chat_id, "Create الخدمة", e)
+            return
             
         # 12) انتظار رابط النشر
         await send_msg(context, chat_id, "12) انتظار رابط النشر...")
@@ -192,37 +179,23 @@ async def run_sso_flow(update, context, sso_url, image):
             final_url = await link_locator.get_attribute("href")
             domain = urlparse(final_url).netloc if final_url else final_url.replace("https://", "").split("/")[0]
             
-            await send_msg(context, chat_id, f"🎉 تم النشر!\n\nالرابط:\nhttps://{domain}")
-            
-            # إرسال الملفات
-            from bot.handlers import DARK_FILES, build_darktunnel_uri_with_host
-            import io
-            for dark in DARK_FILES:
-                uri = build_darktunnel_uri_with_host(dark["uri"], domain)
-                if uri:
-                    filename = f"{dark['name']}_{domain}.dark"
-                    bio = io.BytesIO(uri.encode())
-                    bio.name = filename
-                    await context.bot.send_document(chat_id=chat_id, document=bio, filename=filename)
+            # إرسال الرسالة النهائية (رابط run.app + رابط VLESS)
+            vless_link = VLESS_TEMPLATE.format(domain=domain)
+            success_msg = (
+                f"🎉 تم النشر!\n\n"
+                f"الرابط:\n{final_url}\n\n"
+                f"📋 VLESS:\n`{vless_link}`"
+            )
+            await send_msg(context, chat_id, success_msg)
                     
-        except Exception:
-            shot_path = f"/tmp/error_{chat_id}.png"
-            await page.screenshot(path=shot_path)
-            await send_msg(context, chat_id, f"⚠️ تجمد في مرحلة النشر\nسيتم تخطي دورك.")
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            if os.path.exists(shot_path): os.remove(shot_path)
+        except Exception as e:
+            await handle_step_error(page, context, chat_id, "انتظار رابط النشر", e)
+            return
             
     except Exception as e:
-        log.error(f"Flow error: {e}")
-        shot_path = f"/tmp/fatal_{chat_id}.png"
-        try: await page.screenshot(path=shot_path)
-        except: pass
-        await send_msg(context, chat_id, f"⚠️ خطأ غير متوقع: {str(e)[:100]}")
-        if os.path.exists(shot_path):
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            os.remove(shot_path)
-            
+        if page:
+            await handle_step_error(page, context, chat_id, "خطأ غير متوقع", e)
+        else:
+            await send_msg(context, chat_id, f"⚠️ خطأ غير متوقع: {str(e)[:100]}")
     finally:
         await browser.close()
