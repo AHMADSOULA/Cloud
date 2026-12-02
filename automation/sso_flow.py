@@ -1,31 +1,22 @@
-"""
-automation/sso_flow.py
-- رسالة وحدة كتبدل مع الخطوات
-- سريع وما كياكلش الرام بزاف
-- كيكتشف إلا رجع لصفحة تسجيل الدخول (Sign in) وكيرجع account_deleted
-"""
+# automation/sso_flow.py
 import re
 import asyncio
 import os
 from urllib.parse import urlparse, parse_qs
-
 from automation.console import CloudConsole
 from utils.logger import get_logger
 
 log = get_logger("SSOFlow")
 
-
 def extract_project_id(url: str) -> str:
     m = re.search(r'(qwiklabs-gcp-[\w-]+)', url or "")
     return m.group(1) if m else None
-
 
 def extract_domain_from_service_url(service_url: str) -> str:
     s = (service_url or "").strip()
     if s.startswith("http://") or s.startswith("https://"):
         return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
-
 
 def extract_authuser(page_url: str) -> str:
     try:
@@ -34,206 +25,85 @@ def extract_authuser(page_url: str) -> str:
     except Exception:
         return '1'
 
-
-def extract_email_from_url(url: str) -> str:
-    try:
-        m = re.search(r'Email%3D([^%&]+%40qwiklabs\.net)', url or "")
-        if m:
-            from urllib.parse import unquote
-            return unquote(m.group(1))
-        m = re.search(r'Email=([^&\s#]+@qwiklabs\.net)', url or "")
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-    return None
-
-
-def _has_password(url: str) -> bool:
-    return "password=" in (url or "").lower()
-
-
-async def _is_dashboard(page) -> bool:
-    try:
-        return await page.evaluate("""
-            () => {
-                const url = window.location.href.toLowerCase();
-                if (url.includes('console.cloud.google.com') &&
-                    !url.includes('signin') &&
-                    !url.includes('accounts.google.com')) {
-                    const body = (document.body.innerText || '').toLowerCase();
-                    if (body.includes('sign in') && body.includes('google account')) return false;
-                    return true;
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-async def _is_blocked(page) -> str:
-    try:
-        return await page.evaluate("""
-            () => {
-                const url = window.location.href.toLowerCase();
-                const body = (document.body.innerText || '').toLowerCase();
-
-                // Sign-in or a loading page does not prove the account was deleted.
-                // Only return account_deleted when Google explicitly says the account is closed/deleted.
-
-                // Detect account deleted/closed only from explicit page text.
-                if (body.includes('account deleted') || 
-                    body.includes('account has been deleted') || 
-                    body.includes('account is closed') ||
-                    body.includes('تم حذف الحساب') ||
-                    body.includes('تم إغلاق الحساب')) {
-                    return 'account_deleted';
-                }
-
-                return null;
-            }
-        """)
-    except Exception:
-        return None
-
-
 async def run_sso_flow(context, sso_url: str, image: str, sender=None, user_tag="@user") -> dict:
     project_id = extract_project_id(sso_url)
     if not project_id:
         raise RuntimeError("❌ Project ID ماكانش في الرابط.")
-
-    if _has_password(sso_url):
-        region = "us-central1"
-        flag = "🇺🇸"
-    else:
-        region = "europe-west1"
-        flag = "🇧🇪"
 
     log.info(f"🚀 SSO — project={project_id}")
     console = CloudConsole(context, sender=None, user_tag=user_tag)
 
     page = await context.new_page()
 
-    async def send_step_shot(caption: str):
-        if not sender:
-            return
-        path = f"/tmp/cloud_step_{int(asyncio.get_event_loop().time() * 1000)}.png"
-        try:
-            await page.screenshot(path=path, full_page=False, timeout=20000, animations="disabled")
-            with open(path, "rb") as photo:
-                await sender.reply_photo(photo=photo, caption=caption[:900])
-        except Exception as exc:
-            log.warning("⚠️ screenshot %s: %s", caption, str(exc)[:180])
-        finally:
-            try:
-                if os.path.exists(path): os.remove(path)
-            except Exception:
-                pass
-
     try:
-        # 1
+        # 1. فتح الرابط
         if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [1/6] فتح الرابط")
+            try: await sender.edit_text("⏳𝙡𝙚𝙩 𝙢𝙚 𝙨𝙚𝙚 𝙬𝙝𝙖𝙩 𝙄 𝙘𝙖𝙣 𝙙𝙤...")
             except: pass
             
-        try:
-            await page.goto(sso_url, wait_until="domcontentloaded", timeout=40000)
-        except Exception:
-            await page.goto(sso_url, wait_until="commit", timeout=40000)
+        await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
 
-        await page.wait_for_timeout(1500)
-        await send_step_shot("📸 الخطوة 1/7: فتح رابط الجلسة")
-
-        blocked = await _is_blocked(page)
-        if blocked:
-            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
-            return {"success": False, "error": blocked, "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
-
-        # 2
         if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [2/6] شروط الخدمة TOS")
+            try: await sender.edit_text("🔄 𝙎𝙩𝙚𝙥 𝙤𝙣𝙚...")
             except: pass
             
-        try:
-            await console.step1_welcome_screen(page)
-        except Exception as exc:
-            log.warning("step1 welcome: %s", str(exc)[:180])
-        await send_step_shot("📸 الخطوة 2/7: صفحة Welcome بعد محاولة النزول والمتابعة")
-        await page.wait_for_timeout(1000)
+        await console.step1_welcome_screen(page)
 
-        # 3
         if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [3/6] الموافقة Terms")
+            try: await sender.edit_text("⏳𝙩𝙖𝙠𝙞𝙣𝙜 𝙖 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚 𝙛𝙞𝙧𝙨𝙩...")
             except: pass
             
-        try:
-            await console.step2_terms_dialog(page)
-        except Exception as exc:
-            log.warning("step2 terms: %s", str(exc)[:180])
-        await send_step_shot("📸 الخطوة 3/7: بعد فحص خطوة الموافقة")
-        await page.wait_for_timeout(1000)
+        # انتظار الداشبورد (هنا سيتوقف إذا كان يحتاج باسوورد)
+        await page.wait_for_url("**/home/dashboard**", timeout=45000)
+        
+        current_qs = parse_qs(urlparse(page.url).query)
+        authuser = current_qs.get('authuser', ['1'])[0]
 
-        # 4
         if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [4/6] انتظار Dashboard")
-            except: pass
-
-        dashboard_ok = False
-        for i in range(15): # قللنا الوقت باش نسرعو
-            await page.wait_for_timeout(1000)
-            blocked = await _is_blocked(page)
-            if blocked:
-                await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
-                return {"success": False, "error": blocked, "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
-
-            if await _is_dashboard(page):
-                dashboard_ok = True
-                break
-
-        if not dashboard_ok:
-            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
-            return {"success": False, "error": "signin", "message": ("❌ حساب محذوف أو مغلق" if blocked == "account_deleted" else "⚠️ صفحة تسجيل الدخول أو التحميل لم تكتمل؛ تحقق من جلسة Google Skills"), "screenshot": "/tmp/blocked.png"}
-
-        authuser = extract_authuser(page.url)
-
-        # 5
-        if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [5/6] تفعيل API")
+            try: await sender.edit_text("🔄𝙉𝙤𝙬 𝙨𝙩𝙚𝙥 𝙩𝙬𝙤...")
             except: pass
             
-        try:
-            await console.step3_enable_api(page, project_id, authuser)
-        except Exception: pass
+        await console.step2_tos_and_country(page)
 
-        # 6
         if sender:
-            try: await sender.edit_text("⏳ جاري التنفيذ... [6/6] إنشاء Cloud Run")
+            try: await sender.edit_text("🔄 𝙎𝙩𝙚𝙥 𝙩𝙝𝙧𝙚𝙚 𝙖𝙨 𝙛𝙖𝙨𝙩 𝙖𝙨 𝙄 𝙘𝙖𝙣 𝙗𝙧𝙤 ...")
             except: pass
             
+        await console.step3_enable_api(page, project_id, authuser)
+
+        if sender:
+            try: await sender.edit_text("🔄 𝙣𝙤𝙬 𝙩𝙝𝙚 𝙧𝙚𝙖𝙡 𝙟𝙤𝙗: 𝙎𝙩𝙚𝙥 𝙛𝙤𝙪𝙧...")
+            except: pass
+            
+        await console.step4_create_cloud_run(page, project_id, authuser, image)
+
+        if sender:
+            try: await sender.edit_text("⏳𝙬𝙖𝙞𝙩, 𝙟𝙪𝙨𝙩 𝙤𝙣𝙚 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚...")
+            except: pass
+            
+        final_url = await console.step5_get_deployed_url(page)        
+        domain = extract_domain_from_service_url(final_url)
+
+        return {
+            "success": True,
+            "final_url": final_url,
+            "domain": domain,
+        }
+
+    except Exception as e:
+        # 🔴 في حالة حدوث أي خطأ، نأخذ صورة ونتوقف فوراً ونرجع الخطأ
+        log.error(f"❌ فشل التنفيذ: {e}")
+        screenshot_path = f"/tmp/error_{int(asyncio.get_event_loop().time())}.png"
         try:
-            await console.step4_create_cloud_run(page, project_id, authuser, image, region=region)
-        except Exception as e:
-            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
-            return {"success": False, "error": "step4_failed", "message": str(e)[:200], "screenshot": "/tmp/blocked.png"}
-
-        await page.wait_for_timeout(500)
-
-        # 7 - انتظار الرابط
-        try:
-            final_url = await console.step5_get_deployed_url(page)
-            domain = extract_domain_from_service_url(final_url)
-        except Exception as e:
-            await page.screenshot(path="/tmp/blocked.png", timeout=20000, animations="disabled")
-            return {"success": False, "error": "step5_failed", "message": str(e)[:200], "screenshot": "/tmp/blocked.png"}
-
+            await page.screenshot(path=screenshot_path, full_page=True)
+        except:
+            pass
+            
+        return {
+            "success": False,
+            "error_msg": str(e),
+            "screenshot": screenshot_path
+        }
     finally:
         try: await page.close()
         except: pass
-
-    return {
-        "success": True,
-        "final_url": final_url,
-        "domain": domain,
-        "flag": flag,
-    }
