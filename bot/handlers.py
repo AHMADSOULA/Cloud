@@ -1,8 +1,5 @@
 # bot/handlers.py
 import asyncio
-import io
-import base64
-import json
 import os
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -16,42 +13,6 @@ from config import config
 from automation.sso_flow import run_sso_flow
 
 log = get_logger("Handlers")
-
-# ═══════════════════════════════════════════
-# ملفات Cloud Run
-# ═══════════════════════════════════════════
-DARK_FILES = [
-    {"name": "YOUTUBE_4H", "uri": "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoiQEFNMl9EMyBZT1VUVUJFIiwidmxlc3NUdW5uZWxDb25maWciOnsidjJyYXlDb25maWciOnsiaG9zdCI6Imdvb2dsZS5jb20iLCJwb3J0Ijo0NDMsInV1aWQiOiJhYWFhMTExMS1iYmJiLTRjY2MtOGRkZC1lZWVlZmZmZjAwMDAiLCJzZXJ2ZXJOYW1lSW5kaWNhdGlvbiI6Imdvb2dsZXZpZGVvLmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTQ0NTg4MjYxNDUzNi51cy1jZW50cmFsMS5ydW4uYXBwIn19fQ=="},
-    {"name": "SNAPCHAT_4H", "uri": "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoiU05BUENIQVRfNEhf8J-HuvCfh7giLCJ2bGVzc1R1bm5lbENvbmZpZyI6eyJ2MnJheUNvbmZpZyI6eyJob3N0IjoiZ29vZ2xlLmNvbSIsInBvcnQiOjQ0MywidXVpZCI6ImFhYWExMTExLWJiYmItNGNjYy04ZGRkLWVlZWVmZmZmMDAwMCIsInNlcnZlck5hbWVJbmRpY2F0aW9uIjoiYXBpLnNuYXBjaGF0LmNvbSIsIndzUGF0aCI6Ii9UZWxlZ3JhbS9AQU0yX0QzL0BBSE1BRDMyMTQiLCJ3c0hlYWRlckhvc3QiOiJhaG1lZC12aXAxLTEwMjc5NzcwNDc4OC51cy1jZW50cmFsMS5ydW4uYXBwIn0sImluamVjdENvbmZpZyI6eyJtb2RlIjoiUFJPWFkiLCJwcm94eUhvc3QiOiIxNTcuMjQwLjkuMzkiLCJwYXlsb2FkIjoiQ09OTkVDVCBbaG9zdF06W3BvcnRdIEhUVFAvMS4xW2NybGZdeC1jb25uZWN0ZWQtdG86IDM0LjE0My43Mi4yW2NybGZdcHJveHktY29ubmVjdGlvbjoga2VlcC1hbGl2ZVtjcmxmXWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl11c2VyLWFnZW50OiBGQkFWLzAuMCBbY3JsZl14LWlvcmctYnNpZDogQEFNMl9EM1tjcmxmXVtjcmxmXSJ9fX0="},
-    {"name": "FREE_4H", "uri": "darktunnel://eyJ0eXBlIjoiVkxFU1MiLCJuYW1lIjoiRlJFRV80SF_wn4e68J-HuCIsInZsZXNzVHVubmVsQ29uZmlnIjp7InYycmF5Q29uZmlnIjp7Imhvc3QiOiJhbHQxMy55dDMuZ2dwaHQuY29tIiwicG9ydCI6NDQzLCJ1dWlkIjoiYWFhYTExMTEtYmJiYi00Y2NjLThkZGQtZWVlZWZmZmYwMDAwIiwic2VydmVyTmFtZUluZGljYXRpb24iOiJhbHQxMy55dDMuZ2dwaHQuY29tIiwid3NQYXRoIjoiL1RlbGVncmFtL0BBTTJfRDMvQEFITUFEMzIxNCJ9LCJpbmplY3RDb25maWciOnsiZW5hYmxlZCI6dHJ1ZSwibW9kZSI6IlBST1hZIiwicHJveHlIb3N0IjoiMTU3LjI0MC45LjM5IiwicGF5bG9hZCI6IkNPTk5FQ1QgW2hvc3RdOltwb3J0XSBIVFRQLzEuMVtjcmxmXXgtY29ubmVjdGVkLXRvOiAzNC4xNDMuNzIuMltjcmxmXXByb3h5LWNvbm5lY3Rpb246IGtlZXAtYWxpdmVbY3JsZl1jb25uZWN0aW9uOiBrZWVwLWFsaXZlW2NybGZdeC1pb3JnLWJzaWQ6IEBBTTJfRDNbY3JsZl1bY3JsZl0ifX19"},
-]
-
-def _b64_pad(s: str) -> str:
-    s = s.strip()
-    return s + ("=" * ((4 - (len(s) % 4)) % 4)) if s else s
-
-def build_darktunnel_uri_with_host(base_uri: str, new_host: str) -> str:
-    try:
-        raw_b64 = base_uri.split("darktunnel://", 1)[1].strip()
-        raw_b64 = _b64_pad(raw_b64)
-        decoded = base64.b64decode(raw_b64.encode("utf-8")).decode("utf-8")
-        data = json.loads(decoded)
-        v2ray = data.get("vlessTunnelConfig", {}).get("v2rayConfig")
-        if v2ray and "wsHeaderHost" not in v2ray:
-            v2ray["wsHeaderHost"] = new_host
-        else:
-            stack = [data]
-            while stack:
-                cur = stack.pop()
-                if isinstance(cur, dict):
-                    if "wsHeaderHost" in cur: cur["wsHeaderHost"] = new_host
-                    stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
-                elif isinstance(cur, list):
-                    stack.extend(v for v in cur if isinstance(v, (dict, list)))
-        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return "darktunnel://" + base64.b64encode(raw).decode("utf-8")
-    except Exception:
-        return None
 
 def is_admin(user_id: int) -> bool:
     return user_id == config.ADMIN_ID
@@ -100,8 +61,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     sso_url = urls[0]
     
-    # 🔍 التحقق الدقيق: هل الرابط يحتوي على password أو token؟
-    # إذا كان يحتوي على أياً منهما، لا نطلب كلمة سر ونكمل مباشرة
+    # فحص كلمة السر (إذا لم يوجد password أو token)
     if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
         context.user_data['pending_sso_url'] = sso_url
         context.user_data['waiting_for_password'] = True
@@ -127,7 +87,6 @@ async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try: os.remove(shot_path)
         except: pass
         
-    # إضافة الباسوورد للرابط
     if "password=" not in sso_url.lower():
         if "?" in sso_url:
             sso_url += f"&password={password}"
