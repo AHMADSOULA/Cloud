@@ -71,25 +71,20 @@ async def handle_tos(page):
 
 async def fill_container_image_url(page, image):
     """تعبئة حقل رابط الصورة باستخدام محددات دقيقة لتجنب حقول CPU المخفية"""
-    # 1. عبر aria-label
     try:
         locator = page.locator('input[aria-label="Container Image URL"]')
         await locator.wait_for(state="visible", timeout=5000)
         await locator.fill(image)
         return True
-    except Exception:
-        pass
+    except Exception: pass
     
-    # 2. عبر get_by_label
     try:
         locator = page.get_by_label("Container Image URL", exact=False)
         await locator.wait_for(state="visible", timeout=5000)
         await locator.fill(image)
         return True
-    except Exception:
-        pass
+    except Exception: pass
     
-    # 3. عبر formcontrolname
     for control_name in ["imageUrl", "imageName", "containerImage"]:
         try:
             locator = page.locator(f'input[formcontrolname="{control_name}"]')
@@ -97,26 +92,21 @@ async def fill_container_image_url(page, image):
                 await locator.wait_for(state="visible", timeout=3000)
                 await locator.fill(image)
                 return True
-        except Exception:
-            continue
+        except Exception: continue
     
-    # 4. عبر mat-form-field
     try:
         locator = page.locator('mat-form-field', has_text="Container Image URL").locator('input')
         await locator.wait_for(state="visible", timeout=5000)
         await locator.fill(image)
         return True
-    except Exception:
-        pass
+    except Exception: pass
     
-    # 5. عبر get_by_placeholder
     try:
         locator = page.get_by_placeholder("Container Image URL", exact=False)
         await locator.wait_for(state="visible", timeout=3000)
         await locator.fill(image)
         return True
-    except Exception:
-        pass
+    except Exception: pass
     
     raise Exception("لم يتم العثور على حقل إدخال رابط الصورة بأي من الطرق المتاحة.")
 
@@ -137,40 +127,38 @@ async def run_sso_flow(update, context, sso_url, image):
         await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
 
-        # ⏳ نظام الانتظار الذكي: ننتظر حتى يتم تسجيل الدخول التلقائي أو تظهر مشكلة
-        logged_in = False
-        for _ in range(30): # الانتظار لمدة 30 ثانية كحد أقصى
-            await asyncio.sleep(1)
-            
-            if "console.cloud.google.com" in page.url:
-                logged_in = True
-                break
-                
+        # التحقق من وجود كلمة سر (في حال لم يتم إضافتها من قبل في handlers)
+        if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
+            if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
+                shot_path = f"/tmp/password_{chat_id}.png"
+                await page.screenshot(path=shot_path)
+                await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
+                context.user_data['waiting_for_password'] = True
+                context.user_data['pending_sso_url'] = sso_url
+                context.user_data['password_screenshot'] = shot_path
+                return
+
+        # ⏳ الخطوة الأهم: الانتظار الصارم حتى تفتح لوحة التحكم (مثل GC.py)
+        try:
+            await page.wait_for_url("**/home/dashboard**", timeout=45000)
+        except Exception:
+            # إذا فشل الدخول للوحة التحكم، نتحقق من سبب المشكلة
+            body_text = ""
             try:
                 body_text = await page.locator("body").inner_text()
-                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
-                    await handle_step_error(page, context, chat_id, "unknown", "الحساب محذوف.")
-                    return
             except: pass
             
-            if "accounts.google.com" in page.url:
-                try:
-                    if await page.locator("input[type='password']").is_visible():
-                        if "password=" in sso_url.lower() or "token=" in sso_url.lower():
-                            await handle_step_error(page, context, chat_id, "الدخول", "التوكن أو كلمة السر غير صالحة.")
-                            return
-                        else:
-                            shot_path = f"/tmp/password_{chat_id}.png"
-                            await page.screenshot(path=shot_path)
-                            await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-                            context.user_data['waiting_for_password'] = True
-                            context.user_data['pending_sso_url'] = sso_url
-                            context.user_data['password_screenshot'] = shot_path
-                            return
-                except: pass
-
-        if not logged_in:
-            await handle_step_error(page, context, chat_id, "الدخول", "انتهت مهلة الانتظار ولم يتم التحويل للداشبورد. قد يكون التوكن منتهي الصلاحية.")
+            shot_path = f"/tmp/fail_login_{chat_id}.png"
+            await page.screenshot(path=shot_path, full_page=True)
+            
+            if "Account deleted" in body_text or "account has been deleted" in body_text or "تم حذف الحساب" in body_text or "account is closed" in body_text:
+                await send_msg(context, chat_id, "❌ الحساب محذوف أو تم إغلاقه.")
+            else:
+                await send_msg(context, chat_id, "⚠️ توقف في مرحلة الدخول: التوكن غير صالح أو لم يتم التحويل للوحة التحكم.")
+                
+            with open(shot_path, "rb") as f:
+                await context.bot.send_photo(chat_id=chat_id, photo=f)
+            if os.path.exists(shot_path): os.remove(shot_path)
             return
 
         await send_msg(context, chat_id, "2 ✅")
@@ -202,7 +190,6 @@ async def run_sso_flow(update, context, sso_url, image):
         await page.goto(run_url, wait_until="domcontentloaded")
         await page.wait_for_timeout(3000)
         
-        # إغلاق نافذة الشروط إذا ظهرت
         await handle_tos(page)
         await send_msg(context, chat_id, "7 ✅")
         
@@ -221,7 +208,7 @@ async def run_sso_flow(update, context, sso_url, image):
         # 10) Create الخدمة
         await send_msg(context, chat_id, "10) Create الخدمة...")
         try:
-            await handle_tos(page) # تأكيد إضافي قبل الإنشاء
+            await handle_tos(page)
             
             await page.get_by_role("radio", name="Allow public access").click()
             await page.get_by_role("radio", name="Instance-based").click()
@@ -243,7 +230,6 @@ async def run_sso_flow(update, context, sso_url, image):
             final_url = await link_locator.get_attribute("href")
             domain = urlparse(final_url).netloc if final_url else final_url.replace("https://", "").split("/")[0]
             
-            # إرسال الرسالة النهائية (رابط run.app + رابط VLESS)
             vless_link = VLESS_TEMPLATE.format(domain=domain)
             success_msg = (
                 f"🎉 تم النشر!\n\n"
