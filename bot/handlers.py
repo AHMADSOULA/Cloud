@@ -15,42 +15,6 @@ def is_admin(user_id: int) -> bool:
     return user_id == config.ADMIN_ID
 
 # ═══════════════════════════════════════════
-# نظام الطابور (Queue Worker)
-# ═══════════════════════════════════════════
-async def queue_worker(application):
-    while True:
-        job = await deployment_queue.get()
-        chat_id = job['chat_id']
-        sso_url = job['sso_url']
-        image = job['image']
-        
-        # إرسال رسالة أولية سيتم تعديلها باستمرار
-        status_msg = await application.bot.send_message(chat_id=chat_id, text="⏳ **جاري بدء التنفيذ...**", parse_mode="Markdown")
-        
-        success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg)
-        
-        if success:
-            # 🔥 خصم النقاط فقط عند النجاح
-            udata = await db.get_user(chat_id)
-            if udata['first_deploy'] == 0:
-                await db.set_first_deploy_done(chat_id)
-            else:
-                await db.deduct_points(chat_id, 3)
-                
-            vless_result = VLESS_TEMPLATE.format(domain=domain)
-            final_text = (
-                f"✅ **تم النشر بنجاح!**\n\n"
-                f"⏱️ **الوقت المستغرق:** {duration}\n\n"
-                f"🔗 **الرابط:**\n`{final_url}`\n\n"
-                f"📋 **رابط VLESS:**\n`{vless_result}`\n\n"
-                f"💸 تم خصم 3 نقاط من رصيدك." if udata['first_deploy'] == 1 else 
-                f"✅ **تم النشر بنجاح!**\n\n⏱️ **الوقت المستغرق:** {duration}\n\n🔗 **الرابط:**\n`{final_url}`\n\n📋 **رابط VLESS:**\n`{vless_result}`\n\n🎁 **(هذه أول مرة لك، النشر مجاني!)**"
-            )
-            await application.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=final_text, parse_mode="Markdown")
-        
-        deployment_queue.task_done()
-
-# ═══════════════════════════════════════════
 # الأوامر الأساسية
 # ═══════════════════════════════════════════
 
@@ -71,6 +35,52 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("👋 مرحباً ADMIN", reply_markup=main_menu(True))
     else:
         await update.message.reply_text(messages.WELCOME_USER, reply_markup=main_menu(False), parse_mode="Markdown")
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دالة إلغاء العملية الحالية - تمت إضافتها لحل مشكلة Railway"""
+    context.user_data.clear()
+    await update.message.reply_text("🚫 تم إلغاء العملية الحالية بنجاح.")
+
+# ═══════════════════════════════════════════
+# نظام الطابور (Queue Worker)
+# ═══════════════════════════════════════════
+async def queue_worker(application):
+    while True:
+        job = await deployment_queue.get()
+        chat_id = job['chat_id']
+        sso_url = job['sso_url']
+        image = job['image']
+        
+        # إرسال رسالة أولية سيتم تعديلها باستمرار
+        status_msg = await application.bot.send_message(chat_id=chat_id, text="⏳ **جاري بدء التنفيذ...**", parse_mode="Markdown")
+        
+        success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg)
+        
+        if success:
+            # 🔥 خصم النقاط فقط عند النجاح
+            udata = await db.get_user(chat_id)
+            if udata['first_deploy'] == 0:
+                await db.set_first_deploy_done(chat_id)
+                final_text = (
+                    f"✅ **تم النشر بنجاح!**\n\n"
+                    f"⏱️ **الوقت المستغرق:** {duration}\n\n"
+                    f"🔗 **الرابط:**\n`{final_url}`\n\n"
+                    f"📋 **رابط VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`\n\n"
+                    f"🎁 **(هذه أول مرة لك، النشر مجاني!)**"
+                )
+            else:
+                await db.deduct_points(chat_id, 3)
+                final_text = (
+                    f"✅ **تم النشر بنجاح!**\n\n"
+                    f"⏱️ **الوقت المستغرق:** {duration}\n\n"
+                    f"🔗 **الرابط:**\n`{final_url}`\n\n"
+                    f"📋 **رابط VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`\n\n"
+                    f"💸 تم خصم 3 نقاط من رصيدك."
+                )
+            
+            await application.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=final_text, parse_mode="Markdown")
+        
+        deployment_queue.task_done()
 
 # ═══════════════════════════════════════════
 # معالجة الأزرار
