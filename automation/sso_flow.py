@@ -35,12 +35,22 @@ async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
     """ترسل صورة للشاشة مع سبب الخطأ"""
     try:
         await asyncio.sleep(0.5) 
-        # صورة بحجم الشاشة فقط لسرعة الإرسال
         img_bytes = await page.screenshot(full_page=False, timeout=3000) 
         caption = f"❌ **توقف التنفيذ:** {step_name}\n\n🔍 **السبب:**\n`{str(error_msg)[:300]}`"
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
     except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:200]}`")
+
+async def check_session_validity(page):
+    """فحص سريع جداً للتأكد من أننا لم نُطرد لصفحة تسجيل الدخول"""
+    if "accounts.google.com" in page.url.lower():
+        return False
+    try:
+        html = await page.content()
+        if "Sign in" in html and "Email or phone" in html and "to continue to Google Cloud Platform" in html:
+            return False
+    except: pass
+    return True
 
 async def step1_welcome_screen(page):
     try: await page.wait_for_load_state("domcontentloaded", timeout=5000)
@@ -104,49 +114,31 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         page = await ctx.new_page()
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول (سريعة جداً مع اكتشاف الأخطاء) ---
+        # --- المرحلة 1: الدخول ---
         try:
             await update_msg(status_msg, "🔄 **جاري الدخول...**")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
             await step1_welcome_screen(page)
             
             logged_in = False
-            # ننتظر 15 ثانية كحد أقصى للدخول
             for _ in range(15):
                 await asyncio.sleep(1)
-                url = page.url.lower()
-                
-                # إذا دخلنا لوحة التحكم
-                if "console.cloud.google.com" in url:
+                if "console.cloud.google.com" in page.url.lower():
                     logged_in = True
                     break
                     
-                try:
-                    body = await page.locator("body").inner_text(timeout=1000)
-                except:
-                    body = ""
+                if not await check_session_validity(page):
+                    raise LoginFailedError("الرابط غير صالح أو الحساب محذوف (يطلب تسجيل دخول).")
                 
-                # اكتشاف الحساب المحذوف
-                if "Account deleted" in body or "تم حذف الحساب" in body:
-                    raise AccountDeletedError("الحساب محذوف أو تم إغلاقه.")
-                
-                # اكتشاف البقاء في صفحة تسجيل الدخول
-                if "accounts.google.com" in url or "Sign in" in body or "Email or phone" in body:
-                    await asyncio.sleep(2) # نعطيه فرصة للتحويل التلقائي
-                    if "console.cloud.google.com" not in page.url.lower():
-                        raise LoginFailedError("الرابط غير صالح أو يتطلب تسجيل دخول (التوكن منتهي).")
-                        
                 await step2_tos_and_country(page)
 
             if not logged_in:
                 raise LoginFailedError("انتهت مهلة الدخول، لم يتم التحويل للوحة التحكم.")
                 
         except (AccountDeletedError, LoginFailedError) as e:
-            # 🔥 هنا لا نرسل صورة، فقط رسالة سريعة وإغلاق
             await update_msg(status_msg, f"❌ **توقف التنفيذ:**\n{str(e)}")
             return False, None, None, 0
         except Exception as e:
-            # أي خطأ آخر في الدخول يرسل صورة
             await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
             return False, None, None, 0
 
@@ -160,7 +152,13 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await update_msg(status_msg, "🛠️ **جاري تفعيل API...**")
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded", timeout=45000)
-            
+            await page.wait_for_timeout(1500)
+
+            # 🔥 الفحص الجديد: إذا تم طردنا لصفحة الدخول هنا، نعتبره حساب محذوف ونتوقف فوراً بدون صورة
+            if not await check_session_validity(page):
+                await update_msg(status_msg, "❌ **توقف التنفيذ:**\nالحساب محذوف أو انتهت الجلسة أثناء تفعيل API.")
+                return False, None, None, 0
+
             for attempt in range(3):
                 await step2_tos_and_country(page)
                 manage_btn = page.get_by_role("button", name="Manage")
@@ -174,6 +172,12 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                 if await enable_btn.is_visible(timeout=4000):
                     await enable_btn.click(force=True)
                     await page.wait_for_timeout(2000)
+                    
+                    # فحص سريع بعد النقر (تأكد أننا لم نُطرد)
+                    if not await check_session_validity(page):
+                        await update_msg(status_msg, "❌ **توقف التنفيذ:**\nالحساب محذوف أو انتهت الجلسة أثناء تفعيل API.")
+                        return False, None, None, 0
+
                     error_dialog = page.locator("mat-dialog-container", has_text="Error enabling API")
                     if await error_dialog.is_visible(timeout=2000):
                         await error_dialog.get_by_role("button", name="Close").click(force=True)
@@ -199,7 +203,13 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await update_msg(status_msg, "🚀 **جاري الإنشاء...**")
             run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
             await page.goto(run_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(1500)
+
+            # 🔥 الفحص: إذا تم طردنا هنا
+            if not await check_session_validity(page):
+                await update_msg(status_msg, "❌ **توقف التنفيذ:**\nالحساب محذوف أو انتهت الجلسة أثناء الإنشاء.")
+                return False, None, None, 0
+
             await step2_tos_and_country(page)
 
             input_field = None
@@ -233,7 +243,6 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await page.wait_for_timeout(300)
             await page.get_by_role("button", name="Create").click(force=True)
             
-            # صورة للأدمن فقط
             await asyncio.sleep(1.5)
             admin_img = await page.screenshot(full_page=False)
             await context.bot.send_photo(
@@ -277,6 +286,5 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await send_error_screenshot(page, context, chat_id, e, "خطأ غير متوقع")
         return False, None, None, 0
     finally:
-        # 🔥 إغلاق سريع للمتصفح لتحرير الرام
         if page: await page.close()
         await browser.close()
