@@ -1,7 +1,4 @@
-"""
-automation/browser.py
-- headless=True (بلا Xvfb)
-"""
+# automation/browser.py
 import os
 from playwright.async_api import async_playwright
 from config import config
@@ -9,7 +6,6 @@ from automation.stealth import STEALTH_JS
 from utils.logger import get_logger
 
 log = get_logger("Browser")
-
 
 class StealthBrowser:
     def __init__(self):
@@ -20,6 +16,7 @@ class StealthBrowser:
         self.playwright = await async_playwright().start()
         os.makedirs(config.CHROME_PROFILE_DIR, exist_ok=True)
 
+        # 🔥 إعدادات لتقليل استهلاك الرام (RAM) لأقصى درجة
         args = [
             "--disable-blink-features=AutomationControlled",
             "--no-sandbox",
@@ -30,12 +27,17 @@ class StealthBrowser:
             "--no-default-browser-check",
             "--disable-infobars",
             "--window-size=1280,720",
+            "--disable-extensions",
+            "--disable-default-apps",
+            "--mute-audio",
+            "--no-zygote",           # يقلل استهلاك الرام بشكل كبير
+            "--single-process",      # يمنع فتح عمليات خلفية كثيرة
             f"--user-agent={config.USER_AGENT}",
         ]
 
         self.context = await self.playwright.chromium.launch_persistent_context(
             user_data_dir=config.CHROME_PROFILE_DIR,
-            headless=True,  # ✅ مهم — بلا Xvfb
+            headless=True, 
             args=args,
             viewport={"width": 1280, "height": 720},
             user_agent=config.USER_AGENT,
@@ -50,7 +52,7 @@ class StealthBrowser:
         self.context.set_default_timeout(config.PAGE_TIMEOUT)
         self.context.set_default_navigation_timeout(config.NAV_TIMEOUT)
 
-        log.info("✅ المتصفح جاهز (headless=True)")
+        log.info("✅ المتصفح جاهز (وضع توفير الطاقة)")
         return self.context
 
     async def close(self):
