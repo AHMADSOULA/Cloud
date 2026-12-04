@@ -9,46 +9,8 @@ from utils.helpers import extract_urls
 from config import config
 from automation.sso_flow import run_sso_flow, VLESS_TEMPLATE
 
-deployment_queue = asyncio.Queue()
-
 def is_admin(user_id: int) -> bool:
     return user_id == config.ADMIN_ID
-
-# ═══════════════════════════════════════════
-# نظام الطابور (Queue Worker)
-# ═══════════════════════════════════════════
-async def queue_worker(application):
-    while True:
-        job = await deployment_queue.get()
-        chat_id = job['chat_id']
-        sso_url = job['sso_url']
-        image = job['image']
-        cost = job['cost']
-        is_first = job['is_first']
-
-        status_msg = await application.bot.send_message(chat_id=chat_id, text="⏳ **جاري بدء التنفيذ...**", parse_mode="Markdown")
-        success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg)
-
-        if success:
-            if is_first:
-                await db.set_first_deploy_done(chat_id)
-            final_text = (
-                f"✅ **تم النشر بنجاح!**\n\n"
-                f"⏱️ **الوقت المستغرق:** {duration}\n\n"
-                f"🔗 **الرابط:**\n`{final_url}`\n\n"
-                f"📋 **رابط VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`\n\n"
-                f"💸 تم خصم {cost} نقاط من رصيدك."
-            )
-            await application.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=final_text, parse_mode="Markdown")
-        else:
-            # 🔥 استرداد النقاط في حال الفشل
-            if not is_first:
-                await db.add_points(chat_id, cost)
-                await application.bot.send_message(chat_id=chat_id, text=f"⚠️ **فشل النشر، تم استرداد {cost} نقاط إلى رصيدك.**")
-            
-            # رسالة الخطأ تكون قد أُرسلت بالفعل من داخل run_sso_flow
-            
-        deployment_queue.task_done()
 
 # ═══════════════════════════════════════════
 # الأوامر الأساسية
@@ -144,7 +106,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text("📢 أرسل الرسالة المراد إرسالها للجميع:")
 
 # ═══════════════════════════════════════════
-# معالجة الرسائل النصية
+# معالجة الرسائل النصية (بدون طابور)
 # ═══════════════════════════════════════════
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -169,18 +131,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_first = (udata['first_deploy'] == 0)
         cost = 0 if is_first else 3
 
-        # 🔥 خصم النقاط فوراً قبل الدخول في الطابور
         if not is_first:
             await db.deduct_points(user.id, cost)
             await update.message.reply_text(f"💸 تم خصم {cost} نقاط. سيتم استردادها إذا فشلت العملية.", parse_mode="Markdown")
         else:
             await update.message.reply_text("🎁 هذه أول مرة لك، النشر **مجاني**!", parse_mode="Markdown")
 
-        await deployment_queue.put({
-            "chat_id": user.id, "sso_url": urls[0], "image": image,
-            "cost": cost, "is_first": is_first
-        })
-        await update.message.reply_text(f"⏳ **تم إضافتك للطابور.** موقعك: {deployment_queue.qsize()}", parse_mode="Markdown")
+        # 🔥 إرسال رسالة أولية سيتم تعديلها لاحقاً
+        status_msg = await update.message.reply_text("⏳ **جاري بدء التنفيذ...**", parse_mode="Markdown")
+
+        # 🔥 تشغيل العملية في الخلفية بدون طابور (لكل مستخدم متصفحه الخاص)
+        asyncio.create_task(process_deploy(context.application, user.id, urls[0], image, status_msg, cost, is_first))
         return
 
     if mode == "admin_channel" and is_admin(user.id):
@@ -203,3 +164,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text("ℹ️ استخدم الأزرار للتفاعل.")
+
+# ═══════════════════════════════════════════
+# دالة معالجة النشر (Async Task)
+# ═══════════════════════════════════════════
+async def process_deploy(application, chat_id, sso_url, image, status_msg, cost, is_first):
+    success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg)
+
+    if success:
+        if is_first:
+            await db.set_first_deploy_done(chat_id)
+        final_text = (
+            f"✅ **تم النشر بنجاح!**\n\n"
+            f"⏱️ **الوقت المستغرق:** {duration}\n\n"
+            f"🔗 **الرابط:**\n`{final_url}`\n\n"
+            f"📋 **رابط VLESS:**\n`{VLESS_TEMPLATE.format(domain=domain)}`\n\n"
+            f"💸 تم خصم {cost} نقاط من رصيدك."
+        )
+        await application.bot.edit_message_text(chat_id=chat_id, message_id=status_msg.message_id, text=final_text, parse_mode="Markdown")
+    else:
+        if not is_first:
+            await db.add_points(chat_id, cost)
+            await application.bot.send_message(chat_id=chat_id, text=f"⚠️ **فشل النشر، تم استرداد {cost} نقاط إلى رصيدك.**")
