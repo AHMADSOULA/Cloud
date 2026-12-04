@@ -1,8 +1,14 @@
 # database/db.py
 import aiosqlite
+import os
 from config import config
 
 async def init_db():
+    # 🔥 إصلاح مشكلة Railway: إنشاء مجلد قاعدة البيانات إذا لم يكن موجوداً
+    db_dir = os.path.dirname(config.DB_PATH)
+    if db_dir and not os.path.exists(db_dir):
+        os.makedirs(db_dir, exist_ok=True)
+
     async with aiosqlite.connect(config.DB_PATH) as db:
         await db.executescript("""
             CREATE TABLE IF NOT EXISTS users (
