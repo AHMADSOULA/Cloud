@@ -16,11 +16,19 @@ VLESS_TEMPLATE = (
 )
 
 async def update_msg(msg, text):
-    """تحديث رسالة التقدم بدلاً من إرسال رسائل جديدة (أسرع وأنظف)"""
     try:
         await msg.edit_text(text, parse_mode="Markdown")
     except Exception:
         pass
+
+async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
+    """دالة جديدة: ترسل صورة للشاشة مع سبب الخطأ الدقيق"""
+    try:
+        img_bytes = await page.screenshot(full_page=True, timeout=5000)
+        caption = f"❌ **توقف التنفيذ في مرحلة: {step_name}**\n\n🔍 **سبب الخطأ:**\n`{str(error_msg)[:800]}`"
+        await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
+    except Exception as e:
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:500]}`", parse_mode="Markdown")
 
 async def step1_welcome_screen(page):
     try: await page.wait_for_load_state("networkidle", timeout=8000)
@@ -35,6 +43,7 @@ async def step1_welcome_screen(page):
     except: pass
 
 async def step2_tos_and_country(page):
+    """تجاوز شروط الخدمة (TOS)"""
     try:
         dialog = page.locator("mat-dialog-container")
         if await dialog.is_visible(timeout=2000):
@@ -59,7 +68,7 @@ def extract_project_id(url):
     return match.group(1) if match else None
 
 async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
-    start_time = time.time() # بدء حساب الوقت
+    start_time = time.time() 
     project_id = extract_project_id(sso_url)
     if not project_id:
         await update_msg(status_msg, "❌ **الرابط غير صالح:** لا يوجد Project ID.")
@@ -74,77 +83,108 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         ctx = await browser.start()
         page = await ctx.new_page()
         
-        await update_msg(status_msg, "🔄 **جاري فتح الرابط وتسجيل الدخول...**")
-        await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        await step1_welcome_screen(page)
-        
-        logged_in = False
-        for _ in range(20): 
-            await asyncio.sleep(1)
-            if "console.cloud.google.com" in page.url.lower():
-                logged_in = True
-                break
-            body = await page.locator("body").inner_text()
-            if "Email or phone" in body or "Account deleted" in body:
-                await update_msg(status_msg, "❌ **توقف:** الحساب محذوف أو الرابط غير صالح.")
-                return False, None, None, 0
-            await step2_tos_and_country(page)
+        # --- المرحلة 1: الدخول ---
+        try:
+            await update_msg(status_msg, "🔄 **جاري فتح الرابط وتسجيل الدخول...**")
+            await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
+            await step1_welcome_screen(page)
+            
+            logged_in = False
+            for _ in range(20): 
+                await asyncio.sleep(1)
+                if "console.cloud.google.com" in page.url.lower():
+                    logged_in = True
+                    break
+                body = await page.locator("body").inner_text()
+                if "Email or phone" in body or "Account deleted" in body:
+                    raise Exception("الحساب محذوف أو الرابط غير صالح.")
+                await step2_tos_and_country(page)
 
-        if not logged_in:
-            await update_msg(status_msg, "❌ **توقف:** انتهت مهلة الدخول.")
+            if not logged_in:
+                raise Exception("انتهت مهلة الدخول (لم يتم التحويل إلى Google Cloud).")
+        except Exception as e:
+            await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
             return False, None, None, 0
 
         await step2_tos_and_country(page)
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
         
-        await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
-        api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
-        await page.goto(api_url, wait_until="domcontentloaded")
-        await step2_tos_and_country(page)
-        
-        enable_btn = page.get_by_role("button", name="Enable")
-        manage_btn = page.get_by_role("button", name="Manage")
+        # --- المرحلة 2: تفعيل API ---
         try:
-            await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=10000)
+            await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
+            api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
+            await page.goto(api_url, wait_until="domcontentloaded")
+            await step2_tos_and_country(page)
+            
+            enable_btn = page.get_by_role("button", name="Enable")
+            manage_btn = page.get_by_role("button", name="Manage")
+            
+            await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
             if await enable_btn.is_visible():
                 await enable_btn.click(force=True)
                 await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=30000)
-        except: pass
-            
-        await update_msg(status_msg, "🚀 **جاري إنشاء الخدمة وتعبئة البيانات...**")
-        run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
-        await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(2500)
-        await step2_tos_and_country(page)
-        
-        try:
-            label = page.get_by_text("Container Image URL").first
-            await label.click(force=True)
-            await page.wait_for_timeout(300)
-            await page.keyboard.type(image, delay=10)
         except Exception as e:
-            await update_msg(status_msg, f"❌ **خطأ في التعبئة:** {str(e)[:100]}")
+            await send_error_screenshot(page, context, chat_id, e, "تفعيل API")
             return False, None, None, 0
-        
-        await page.wait_for_timeout(1000)
-        await step2_tos_and_country(page)
-        
-        await page.get_by_role("radio", name="Allow public access").click(force=True)
-        await page.get_by_role("radio", name="Instance-based").click(force=True)
-        try: await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
-        except: pass
-        
-        await page.keyboard.press("End")
-        await page.wait_for_timeout(500)
-        await page.get_by_role("button", name="Create").click(force=True)
-        
-        await update_msg(status_msg, "⏳ **تم الإرسال، جاري انتظار رابط النشر (قد يستغرق دقيقة)...**")
-        
-        link_locator = page.locator('a[href*="run.app"]')
-        await link_locator.wait_for(state="visible", timeout=180000) 
-        final_url = await link_locator.get_attribute("href")
-        domain = final_url.replace("https://", "").split("/")[0]
+
+        # --- المرحلة 3: إنشاء الخدمة وتعبئة الحقول ---
+        try:
+            await update_msg(status_msg, "🚀 **جاري إنشاء الخدمة وتعبئة البيانات...**")
+            run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
+            await page.goto(run_url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(3000)
+            await step2_tos_and_country(page)
+            
+            # 🔥 تحديد حقل الصورة بدقة عالية (بدلاً من الطريقة القديمة التي تسببت بالخطأ)
+            input_field = None
+            locators = [
+                page.locator('input[aria-label="Container Image URL"]'),
+                page.get_by_role("textbox", name="Container Image URL"),
+                page.locator('mat-form-field', has_text="Container Image URL").locator('input')
+            ]
+            for loc in locators:
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    input_field = loc.first
+                    break
+                    
+            if not input_field:
+                # محاولة احتياطية: النقر على النص وكتابة الرابط
+                label = page.get_by_text("Container Image URL").first
+                await label.click(force=True)
+                await page.wait_for_timeout(500)
+                await page.keyboard.type(image, delay=20)
+            else:
+                await input_field.click(force=True)
+                await page.wait_for_timeout(500)
+                await input_field.fill(image) # تعبئة أسرع
+            
+            await page.wait_for_timeout(1000)
+            await step2_tos_and_country(page)
+            
+            await page.get_by_role("radio", name="Allow public access").click(force=True)
+            await page.get_by_role("radio", name="Instance-based").click(force=True)
+            try: await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
+            except: pass
+            
+            await page.keyboard.press("End")
+            await page.wait_for_timeout(500)
+            await page.get_by_role("button", name="Create").click(force=True)
+            
+        except Exception as e:
+            await send_error_screenshot(page, context, chat_id, e, "تعبئة الحقول والإنشاء")
+            return False, None, None, 0
+
+        # --- المرحلة 4: انتظار رابط النشر ---
+        try:
+            await update_msg(status_msg, "⏳ **تم الإرسال، جاري انتظار رابط النشر (قد يستغرق دقيقة)...**")
+            link_locator = page.locator('a[href*="run.app"]')
+            await link_locator.wait_for(state="visible", timeout=180000) 
+            final_url = await link_locator.get_attribute("href")
+            domain = final_url.replace("https://", "").split("/")[0]
+        except Exception as e:
+            await send_error_screenshot(page, context, chat_id, e, "انتظار رابط النشر")
+            return False, None, None, 0
         
         # حساب الوقت
         duration_sec = int(time.time() - start_time)
@@ -153,7 +193,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         return True, final_url, domain, duration_str
         
     except Exception as e:
-        await update_msg(status_msg, f"❌ **خطأ غير متوقع:** {str(e)[:100]}")
+        if page:
+            await send_error_screenshot(page, context, chat_id, e, "خطأ غير متوقع")
         return False, None, None, 0
     finally:
         await browser.close()
