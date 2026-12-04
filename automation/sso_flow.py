@@ -20,11 +20,14 @@ async def update_msg(msg, text):
     except Exception: pass
 
 async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
+    """ترسل صورة للشاشة مع سبب الخطأ الدقيق"""
     try:
+        await asyncio.sleep(1) # انتظار بسيط لتحديث الشاشة
         img_bytes = await page.screenshot(full_page=True, timeout=5000)
         caption = f"❌ **توقف التنفيذ في مرحلة: {step_name}**\n\n🔍 **سبب الخطأ:**\n`{str(error_msg)[:800]}`"
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
-    except Exception:
+    except Exception as e:
+        log.error(f"Failed to take screenshot: {e}")
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:500]}`", parse_mode="Markdown")
 
 async def step1_welcome_screen(page):
@@ -40,16 +43,11 @@ async def step1_welcome_screen(page):
     except: pass
 
 async def step2_tos_and_country(page):
-    """
-    التعامل القوي مع نافذة الشروط (TOS) وإجبارها على الاختفاء قبل المتابعة.
-    """
+    """التعامل القوي مع نافذة الشروط (TOS)"""
     dialog_selector = "div.mat-mdc-dialog-content"
     try:
-        # 1. كشف النافذة
         if await page.locator(dialog_selector).is_visible(timeout=3000):
             log.info("⏳ تم اكتشاف نافذة الشروط. جاري المعالجة...")
-            
-            # 2. التمرير داخل النافذة
             try:
                 await page.evaluate(f"""
                     const d = document.querySelector('{dialog_selector}');
@@ -57,8 +55,6 @@ async def step2_tos_and_country(page):
                 """)
                 await asyncio.sleep(0.5)
             except: pass
-
-            # 3. النقر على مربع الاختيار عبر JavaScript
             await page.evaluate("""
                 () => {
                     const cb = document.querySelector('mat-checkbox');
@@ -67,9 +63,7 @@ async def step2_tos_and_country(page):
                     }
                 }
             """)
-            await asyncio.sleep(1.5) # انتظار تفعيل الزر
-
-            # 4. إجبار زر الموافقة على النقر
+            await asyncio.sleep(1.5)
             await page.evaluate("""
                 () => {
                     const btns = Array.from(document.querySelectorAll('button'));
@@ -80,8 +74,6 @@ async def step2_tos_and_country(page):
                     }
                 }
             """)
-
-            # 5. 🔥 أهم خطوة: الانتظار حتى تختفي النافذة تماماً
             log.info("⏳ في انتظار اختفاء نافذة الشروط...")
             await page.wait_for_selector(dialog_selector, state="hidden", timeout=15000)
             await asyncio.sleep(1)
@@ -136,27 +128,33 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
 
-        # --- المرحلة 2: تفعيل API (مع معالجة خطأ Error enabling API) ---
+        # --- المرحلة 2: تفعيل API ---
+        api_success = False
         try:
             await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded")
             
-            # محاولة تفعيل API
-            enable_btn = page.get_by_role("button", name="Enable")
-            manage_btn = page.get_by_role("button", name="Manage")
-            
-            for attempt in range(2): # محاولتان
+            for attempt in range(3): # 3 محاولات
                 await step2_tos_and_country(page) # إغلاق أي شروط
                 
-                if await enable_btn.is_visible():
+                enable_btn = page.get_by_role("button", name="Enable")
+                manage_btn = page.get_by_role("button", name="Manage")
+                disable_api_text = page.get_by_text("Disable API")
+
+                # إذا كان مفعلاً بالفعل
+                if await manage_btn.is_visible(timeout=2000) or await disable_api_text.is_visible(timeout=1000):
+                    api_success = True
+                    break
+
+                if await enable_btn.is_visible(timeout=5000):
                     await enable_btn.click(force=True)
                     await page.wait_for_timeout(2000)
                     
-                    # التحقق من وجود خطأ "Error enabling API"
+                    # التحقق من وجود خطأ
                     error_dialog = page.locator("text='Error enabling API'")
                     if await error_dialog.is_visible(timeout=3000):
-                        log.warning("⚠️ ظهر خطأ تفعيل API، جاري إغلاقه وإعادة المحاولة...")
+                        log.warning("⚠️ ظهر خطأ تفعيل API، جاري إغلاقه...")
                         await page.evaluate("""
                             () => {
                                 const closeBtn = document.querySelector('button[aria-label="Close"]');
@@ -164,20 +162,29 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                             }
                         """)
                         await page.wait_for_timeout(1000)
-                        await step2_tos_and_country(page) # إغلاق الشروط مرة أخرى
+                        await step2_tos_and_country(page)
                         continue # إعادة المحاولة
+                    
+                    # الانتظار حتى يتحول الزر إلى Manage
+                    try:
+                        await expect(manage_btn.or_(disable_api_text)).to_be_visible(timeout=15000)
+                        api_success = True
+                        break
+                    except:
+                        pass # فشلت المحاولة، سنعيد المحاولة في الدورة القادمة
                 
-                # التحقق من نجاح التفعيل
-                if await manage_btn.is_visible(timeout=5000) or await page.get_by_text("Disable API").is_visible():
-                    break
-            else:
-                raise Exception("فشل تفعيل API بعد محاولتين.")
+                await page.wait_for_timeout(2000)
                 
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تفعيل API")
             return False, None, None, 0
 
-        # --- المرحلة 3: إنشاء الخدمة وتعبئة الحقول ---
+        if not api_success:
+            # 🔥 هنا نأخذ صورة للشاشة لأننا فشلنا في التفعيل
+            await send_error_screenshot(page, context, chat_id, "فشل تفعيل API بعد 3 محاولات. يرجى التحقق من الصورة.", "تفعيل API")
+            return False, None, None, 0
+
+        # --- المرحلة 3: إنشاء الخدمة ---
         try:
             await update_msg(status_msg, "🚀 **جاري إنشاء الخدمة وتعبئة البيانات...**")
             run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
@@ -219,7 +226,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await send_error_screenshot(page, context, chat_id, e, "تعبئة الحقول والإنشاء")
             return False, None, None, 0
 
-        # --- المرحلة 4: انتظار رابط النشر ---
+        # --- المرحلة 4: انتظار الرابط ---
         try:
             await update_msg(status_msg, "⏳ **تم الإرسال، جاري انتظار رابط النشر (قد يستغرق دقيقة)...**")
             link_locator = page.locator('a[href*="run.app"]')
