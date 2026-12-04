@@ -20,20 +20,18 @@ async def update_msg(msg, text):
     except Exception: pass
 
 async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
-    """ترسل صورة للشاشة مع سبب الخطأ الدقيق"""
     try:
-        await asyncio.sleep(1) # انتظار بسيط لتحديث الشاشة
+        await asyncio.sleep(1) 
         img_bytes = await page.screenshot(full_page=True, timeout=5000)
         caption = f"❌ **توقف التنفيذ في مرحلة: {step_name}**\n\n🔍 **سبب الخطأ:**\n`{str(error_msg)[:800]}`"
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
-    except Exception as e:
-        log.error(f"Failed to take screenshot: {e}")
+    except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:500]}`", parse_mode="Markdown")
 
 async def step1_welcome_screen(page):
     try: await page.wait_for_load_state("networkidle", timeout=8000)
     except: pass
-    await page.wait_for_timeout(1500)
+    await page.wait_for_timeout(1000)
     await page.keyboard.press("Enter")
     await page.keyboard.press("End")
     try:
@@ -43,40 +41,45 @@ async def step1_welcome_screen(page):
     except: pass
 
 async def step2_tos_and_country(page):
-    """التعامل القوي مع نافذة الشروط (TOS)"""
-    dialog_selector = "div.mat-mdc-dialog-content"
+    """التعامل القوي جداً مع نافذة الشروط (TOS) وإجبارها على الاختفاء"""
+    dialog = page.locator("mat-dialog-container")
     try:
-        if await page.locator(dialog_selector).is_visible(timeout=3000):
+        # 1. كشف النافذة
+        if await dialog.is_visible(timeout=4000):
             log.info("⏳ تم اكتشاف نافذة الشروط. جاري المعالجة...")
-            try:
-                await page.evaluate(f"""
-                    const d = document.querySelector('{dialog_selector}');
-                    if (d) d.scrollTop = d.scrollHeight;
-                """)
-                await asyncio.sleep(0.5)
-            except: pass
+            
+            # 2. التمرير داخل النافذة لضمان ظهور المربع
             await page.evaluate("""
-                () => {
-                    const cb = document.querySelector('mat-checkbox');
-                    if (cb && cb.getAttribute('aria-checked') !== 'true') {
-                        cb.click();
-                    }
+                const dialog = document.querySelector('mat-dialog-container');
+                if (dialog) {
+                    const content = dialog.querySelector('.mat-mdc-dialog-content');
+                    if (content) content.scrollTop = content.scrollHeight;
                 }
             """)
-            await asyncio.sleep(1.5)
-            await page.evaluate("""
-                () => {
-                    const btns = Array.from(document.querySelectorAll('button'));
-                    const agree = btns.find(b => b.innerText.includes('Agree and continue'));
-                    if (agree) {
-                        agree.disabled = false;
-                        agree.click();
-                    }
-                }
-            """)
-            log.info("⏳ في انتظار اختفاء نافذة الشروط...")
-            await page.wait_for_selector(dialog_selector, state="hidden", timeout=15000)
             await asyncio.sleep(1)
+
+            # 3. النقر على مربع الاختيار (بأكثر من طريقة لضمان النجاح)
+            try:
+                checkbox = dialog.get_by_role("checkbox")
+                if await checkbox.count() > 0:
+                    await checkbox.first.click(force=True)
+                else:
+                    await dialog.locator("text='I agree'").first.click(force=True)
+            except: pass
+            
+            await asyncio.sleep(1.5) # انتظار Angular لتفعيل الزر
+
+            # 4. النقر على زر الموافقة بعد التأكد من تفعيله
+            agree_btn = dialog.get_by_role("button", name=re.compile("Agree and continue", re.I))
+            if await agree_btn.count() > 0:
+                try:
+                    await expect(agree_btn).to_be_enabled(timeout=5000)
+                except: pass
+                await agree_btn.click(force=True)
+            
+            # 5. أهم خطوة: الانتظار حتى تختفي النافذة تماماً من الـ DOM
+            await dialog.wait_for(state="hidden", timeout=10000)
+            await asyncio.sleep(1) 
             log.info("✅ تمت الموافقة واختفاء النافذة.")
     except Exception as e:
         log.warning(f"⚠️ لم يتم العثور على نافذة الشروط أو حدث خطأ: {e}")
@@ -136,9 +139,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await page.goto(api_url, wait_until="domcontentloaded")
             
             for attempt in range(3): # 3 محاولات
-                await step2_tos_and_country(page) # إغلاق أي شروط
+                await step2_tos_and_country(page) # إغلاق الشروط أولاً
                 
-                enable_btn = page.get_by_role("button", name="Enable")
                 manage_btn = page.get_by_role("button", name="Manage")
                 disable_api_text = page.get_by_text("Disable API")
 
@@ -147,31 +149,26 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                     api_success = True
                     break
 
+                enable_btn = page.get_by_role("button", name="Enable")
                 if await enable_btn.is_visible(timeout=5000):
                     await enable_btn.click(force=True)
-                    await page.wait_for_timeout(2000)
+                    await page.wait_for_timeout(3000)
                     
-                    # التحقق من وجود خطأ
-                    error_dialog = page.locator("text='Error enabling API'")
+                    # إغلاق نافذة الخطأ إن ظهرت
+                    error_dialog = page.locator("mat-dialog-container", has_text="Error enabling API")
                     if await error_dialog.is_visible(timeout=3000):
                         log.warning("⚠️ ظهر خطأ تفعيل API، جاري إغلاقه...")
-                        await page.evaluate("""
-                            () => {
-                                const closeBtn = document.querySelector('button[aria-label="Close"]');
-                                if (closeBtn) closeBtn.click();
-                            }
-                        """)
+                        await error_dialog.get_by_role("button", name="Close").click(force=True)
                         await page.wait_for_timeout(1000)
-                        await step2_tos_and_country(page)
-                        continue # إعادة المحاولة
+                        continue 
                     
-                    # الانتظار حتى يتحول الزر إلى Manage
+                    # التحقق من نجاح التفعيل
                     try:
                         await expect(manage_btn.or_(disable_api_text)).to_be_visible(timeout=15000)
                         api_success = True
                         break
                     except:
-                        pass # فشلت المحاولة، سنعيد المحاولة في الدورة القادمة
+                        pass 
                 
                 await page.wait_for_timeout(2000)
                 
@@ -180,7 +177,6 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             return False, None, None, 0
 
         if not api_success:
-            # 🔥 هنا نأخذ صورة للشاشة لأننا فشلنا في التفعيل
             await send_error_screenshot(page, context, chat_id, "فشل تفعيل API بعد 3 محاولات. يرجى التحقق من الصورة.", "تفعيل API")
             return False, None, None, 0
 
