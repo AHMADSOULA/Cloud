@@ -1,39 +1,21 @@
-# automation/sso_flow.py
-import asyncio
-import os
+"""
+automation/sso_flow.py
+تنسيق العملية — رسالة وحدة تتغير + region تلقائي
+"""
 import re
+import asyncio
 from urllib.parse import urlparse, parse_qs
+
+from automation.console import CloudConsole
 from utils.logger import get_logger
-from playwright.async_api import expect, TimeoutError as PlaywrightTimeoutError
 
 log = get_logger("SSOFlow")
 
-VLESS_TEMPLATE = (
-    "vless://aaaa1111-bbbb-4ccc-8ddd-eeeeffff0000@google.com:443"
-    "?path=%2FTelegram%2F%40AM2_D3%2F%40AHMAD3214&security=tls&encryption=none"
-    "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
-)
 
-async def handle_error(page, context, chat_id, step_name, error_msg):
-    """دالة التقاط الصورة وإرسال سبب الخطأ (كما في GC.py)"""
-    safe_error = str(error_msg)[:900] + "\n... (تم تقصير الرسالة)" if len(str(error_msg)) > 800 else str(error_msg)
-    shot_path = f"/tmp/err_{step_name}_{chat_id}.png"
-    try:
-        await page.screenshot(path=shot_path, full_page=True)
-        await context.bot.send_message(
-            chat_id=chat_id, 
-            text=f"❌ حدث خطأ في مرحلة:\n**{step_name}**\n\nتفاصيل الخطأ:\n`{safe_error}`",
-            parse_mode="Markdown"
-        )
-        with open(shot_path, "rb") as f:
-            await context.bot.send_photo(chat_id=chat_id, photo=f)
-        if os.path.exists(shot_path): os.remove(shot_path)
-    except Exception as e:
-        await context.bot.send_message(chat_id=chat_id, text=f"❌ حدث خطأ قاتل وما كدرت اخذ سكرين: {str(e)}")
+def extract_project_id(url: str) -> str:
+    m = re.search(r'(qwiklabs-gcp-[\w-]+)', url or "")
+    return m.group(1) if m else None
 
-def extract_project_id(url):
-    match = re.search(r'(qwiklabs-gcp-[\w-]+)', url)
-    return match.group(1) if match else None
 
 def extract_domain_from_service_url(service_url: str) -> str:
     s = (service_url or "").strip()
@@ -41,166 +23,252 @@ def extract_domain_from_service_url(service_url: str) -> str:
         return urlparse(s).netloc.strip()
     return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
 
-# ═══════════════════════════════════════════
-# الخطوات الخمسة (نسخة من GC.py)
-# ═══════════════════════════════════════════
 
-async def step1_welcome_screen(page):
-    await page.wait_for_load_state("networkidle")
-    await page.wait_for_timeout(2000)    
-    await page.keyboard.press("Enter")
+def extract_authuser(page_url: str) -> str:
     try:
-        button = page.locator("text='I understand'")
-        if await button.is_visible(timeout=3000):
-            await button.click(force=True)
-    except:
-        pass
-    await page.wait_for_load_state("networkidle")
-
-async def step2_tos_and_country(page):
-    agree_btn = page.get_by_role("button", name="Agree and continue")
-    try:
-        await agree_btn.wait_for(state="visible", timeout=10000)
-        checkboxes = page.get_by_role("checkbox")
-        await checkboxes.nth(0).click(force=True)
-        await asyncio.sleep(1)
-        await checkboxes.nth(1).click(force=True)
-        await agree_btn.click(force=True)
-        await page.wait_for_load_state("domcontentloaded")
+        qs = parse_qs(urlparse(page_url).query)
+        return qs.get('authuser', ['1'])[0]
     except Exception:
-        log.info("رسالة الشروط لم تظهر، تم التخطي تلقائياً.")
+        return '1'
+
+
+def extract_email_from_url(url: str) -> str:
+    try:
+        m = re.search(r'Email%3D([^%&]+%40qwiklabs\.net)', url or "")
+        if m:
+            from urllib.parse import unquote
+            return unquote(m.group(1))
+        m = re.search(r'Email=([^&\s#]+@qwiklabs\.net)', url or "")
+        if m:
+            return m.group(1)
+        m = re.search(r'([a-zA-Z0-9\.\-]+@qwiklabs\.net)', url or "")
+        if m:
+            return m.group(1)
+    except Exception:
         pass
+    return None
 
-async def step3_enable_api(page, project_id, authuser):
-    api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
-    await page.goto(api_url, wait_until="domcontentloaded")
-    
-    enable_btn = page.get_by_role("button", name="Enable")
-    manage_btn = page.get_by_role("button", name="Manage")
-    disable_btn = page.get_by_text("Disable API") 
-    
+
+def extract_password_from_url(url: str) -> str:
     try:
-        await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
-        if await enable_btn.is_visible():
-            await enable_btn.click(force=True)
-            await expect(manage_btn.or_(disable_btn)).to_be_visible(timeout=60000)
-        elif await manage_btn.is_visible():
-            pass 
-    except Exception as e:
-        raise Exception(f"عطل في إيجاد زر تفعيل الـ API: {str(e)}")
+        m = re.search(r'Password=([^&\s#]+)', url or "")
+        if m:
+            from urllib.parse import unquote
+            return unquote(m.group(1))
+    except Exception:
+        pass
+    return None
 
-async def step4_create_cloud_run(page, project_id, authuser, image):
-    run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
-    await page.goto(run_url, wait_until="domcontentloaded")
-    await page.wait_for_timeout(5000)
-    
+
+def _has_password(url: str) -> bool:
+    return "password=" in (url or "").lower()
+
+
+async def _is_dashboard(page) -> bool:
     try:
-        label = page.get_by_text("Container Image URL").first
-        await label.click(force=True)
-        await page.wait_for_timeout(500)
-        await page.keyboard.type(image, delay=50)
-    except Exception as e:
-        raise Exception(f"فشل في الضغط وكتابة الرابط: {str(e)}")
-    
-    await page.wait_for_timeout(3000)
-    
+        return await page.evaluate("""
+            () => {
+                const url = window.location.href.toLowerCase();
+                if (url.includes('console.cloud.google.com') &&
+                    !url.includes('signin') &&
+                    !url.includes('accounts.google.com')) {
+                    const body = (document.body.innerText || '').toLowerCase();
+                    if (body.includes('sign in') && body.includes('google account')) return false;
+                    if (body.includes('account deleted')) return false;
+                    return true;
+                }
+                return false;
+            }
+        """)
+    except Exception:
+        return False
+
+
+async def _is_blocked(page) -> str:
     try:
-        await page.get_by_role("radio", name="Allow public access").click(force=True)
-        await page.get_by_role("radio", name="Instance-based").click(force=True)
-        try:
-            await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
-        except:
-            pass
-        await page.keyboard.press("End")
-        await page.wait_for_timeout(1000)
-        create_btn = page.get_by_role("button", name="Create")
-        await create_btn.click(force=True)
-    except Exception as e:
-        raise Exception(f"فشل في اختيار الإعدادات أو ضغط Create: {str(e)}")
+        return await page.evaluate("""
+            () => {
+                const url = window.location.href.toLowerCase();
+                const body = (document.body.innerText || '').toLowerCase();
 
-async def step5_get_deployed_url(page):
-    link_locator = page.locator('a[href*="run.app"]')
-    await link_locator.wait_for(state="visible", timeout=120000) 
-    final_url = await link_locator.get_attribute("href")
-    return final_url
+                if (body.includes('account deleted') ||
+                    body.includes('account has been deleted') ||
+                    body.includes('this account was recently deleted')) {
+                    return 'account_deleted';
+                }
 
-# ═══════════════════════════════════════════
-# الدالة الرئيسية (نفس process_sso_link)
-# ═══════════════════════════════════════════
+                if (url.includes('accounts.google.com/signin') && !url.includes('addsession')) {
+                    return 'signin';
+                }
 
-async def run_sso_flow(update, context, sso_url, image):
-    chat_id = update.effective_chat.id
+                if (body.includes('session expired') ||
+                    body.includes('no longer valid') ||
+                    body.includes('invalid link') ||
+                    body.includes('sign in to continue') ||
+                    body.includes('link you followed has expired')) {
+                    return 'expired';
+                }
+
+                return null;
+            }
+        """)
+    except Exception:
+        return None
+
+
+async def run_sso_flow(context, sso_url: str, image: str, sender=None, user_tag="@user") -> dict:
     project_id = extract_project_id(sso_url)
     if not project_id:
-        await context.bot.send_message(chat_id=chat_id, text="❌ Project ID في الرابط.")
-        return
+        raise RuntimeError("❌ Project ID ماكانش في الرابط.")
 
-    from automation.browser import StealthBrowser
-    browser = StealthBrowser()
-    page = None
+    if _has_password(sso_url):
+        region = "us-central1"
+        flag = "🇺🇸"
+        log.info("🇺🇸 Region = US")
+    else:
+        region = "europe-west1"
+        flag = "🇧🇪"
+        log.info("🇧🇪 Region = EU")
 
-    try:
-        ctx = await browser.start()
-        page = await ctx.new_page()
-        
-        # رسالة البداية
-        await context.bot.send_message(chat_id=chat_id, text="⏳𝙡𝙚𝙩 𝙢𝙚 𝙨𝙚𝙚 𝙬𝙝𝙖𝙩 𝙄 𝙘𝙖𝙣 𝙙𝙤...")
-        
-        await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        
-        # الخطوة 1
-        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙎𝙩𝙚𝙥 𝙤𝙣𝙚...")
-        await step1_welcome_screen(page)
-        
-        await context.bot.send_message(chat_id=chat_id, text="⏳𝙩𝙖𝙠𝙞𝙣𝙜 𝙖 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚 𝙛𝙞𝙧𝙨𝙩...")
-        
-        # التحقق من الرابط (تم تعديله ليقبل dashboard العادي أو home/dashboard)
+    log.info(f"🚀 SSO — project={project_id}")
+
+    console = CloudConsole(context, sender=sender, user_tag=user_tag)
+
+    status_msg = None
+    if sender:
         try:
-            await page.wait_for_url(re.compile(r".*(/home/dashboard|/dashboard).*"), timeout=45000)
-        except PlaywrightTimeoutError:
-            # إذا فشل التحويل، نتحقق إذا كان الحساب محذوفاً لنرسل الصورة
+            status_msg = await sender.reply_text("🚀 جاري التنفيذ... [0/8]")
+        except Exception:
+            status_msg = None
+
+    async def update_status(step, text=""):
+        if not status_msg:
+            return
+        try:
+            await status_msg.edit_text(f"🚀 جاري التنفيذ... [{step}/8] {text}")
+        except Exception:
+            pass
+
+    page = await context.new_page()
+    try:
+        # 1
+        await update_status(1, "فتح الرابط")
+        try:
+            await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            await page.goto(sso_url, wait_until="commit", timeout=60000)
+
+        await page.wait_for_timeout(2500)
+
+        blocked = await _is_blocked(page)
+        if blocked:
+            log.warning(f"❌ {blocked}")
+            await console._shot(page, f"❌ {blocked}")
+            messages_map = {
+                "account_deleted": "❌ الحساب محذوف — SSO منتهي",
+                "signin": "❌ رجعنا لصفحة تسجيل الدخول — SSO منتهي",
+                "expired": "❌ الرابط منتهي",
+            }
+            return {"success": False, "error": blocked, "message": messages_map.get(blocked, "❌ SSO منتهي")}
+
+        # 2
+        await update_status(2, "TOS")
+        try:
+            await console.step1_welcome_screen(page)
+        except Exception as e:
+            log.warning(f"⚠️ step1: {e}")
+
+        await page.wait_for_timeout(1500)
+
+        blocked = await _is_blocked(page)
+        if blocked:
+            log.warning(f"❌ {blocked} بعد TOS")
+            await console._shot(page, f"❌ {blocked}")
+            return {"success": False, "error": blocked, "message": "❌ SSO منتهي بعد TOS"}
+
+        # 3
+        await update_status(3, "Terms Dialog")
+        try:
+            await console.step2_terms_dialog(page)
+        except Exception as e:
+            log.warning(f"⚠️ step2: {e}")
+
+        await page.wait_for_timeout(1500)
+
+        # 4
+        log.info("⏳ نستناو Dashboard...")
+        dashboard_ok = False
+        for i in range(20):
+            await page.wait_for_timeout(1000)
+            blocked = await _is_blocked(page)
+            if blocked:
+                log.warning(f"❌ {blocked} بعد {i+1}s")
+                await console._shot(page, f"❌ {blocked}")
+                messages_map = {
+                    "account_deleted": "❌ الحساب محذوف — SSO منتهي",
+                    "signin": "❌ SSO منتهي — رجعنا لصفحة تسجيل الدخول",
+                    "expired": "❌ الرابط منتهي",
+                }
+                return {"success": False, "error": blocked, "message": messages_map.get(blocked, "❌ SSO منتهي")}
+
+            if await _is_dashboard(page):
+                dashboard_ok = True
+                log.info(f"✅ Dashboard بعد {i+1}s")
+                break
+
+        if not dashboard_ok:
+            await console._shot(page, "❌ ما وصلناش Dashboard")
+            return {"success": False, "error": "no_dashboard", "message": "❌ ما وصلناش Dashboard"}
+
+        authuser = extract_authuser(page.url)
+        log.info(f"🔑 authuser = {authuser}")
+
+        # 5
+        await update_status(4, "تفعيل API")
+        try:
+            await console.step3_enable_api(page, project_id, authuser)
+        except Exception as e:
+            log.warning(f"⚠️ step3: {e}")
+
+        # 6
+        await update_status(5, f"إنشاء Cloud Run {flag}")
+        try:
+            await console.step4_create_cloud_run(page, project_id, authuser, image, region=region)
+        except Exception as e:
+            await console._shot(page, "❌ step4 فشل")
+            return {"success": False, "error": "step4_failed", "message": str(e)[:200]}
+
+        # 7
+        await update_status(7, "Create")
+        await page.wait_for_timeout(400)
+
+        # 8
+        await update_status(8, "انتظار الرابط")
+        try:
+            final_url = await console.step5_get_deployed_url(page)
+            domain = extract_domain_from_service_url(final_url)
+        except Exception as e:
+            await console._shot(page, "❌ step5 فشل")
+            return {"success": False, "error": "step5_failed", "message": str(e)[:200]}
+
+        if status_msg:
             try:
-                body_text = await page.locator("body").inner_text()
-                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
-                    raise Exception("الحساب محذوف أو تم إغلاقه.")
-            except: pass
-            raise
-        
-        current_qs = parse_qs(urlparse(page.url).query)
-        authuser = current_qs.get('authuser', ['1'])[0]
-        
-        # الخطوة 2 (الشروط)
-        await context.bot.send_message(chat_id=chat_id, text=f"🔄𝙉𝙤𝙬 𝙨𝙩𝙚𝙥 𝙩𝙬𝙤...")
-        await step2_tos_and_country(page)
-        
-        # الخطوة 3 (تفعيل API)
-        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙎𝙩𝙚𝙥 𝙩𝙝𝙧𝙚𝙚 𝙖𝙨 𝙛𝙖𝙨𝙩 𝙖𝙨 𝙄 𝙘𝙖𝙣 𝙗𝙧𝙤 ...")
-        await step3_enable_api(page, project_id, authuser)
-        
-        # الخطوة 4 (الإنشاء)
-        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙣𝙤𝙬 𝙩𝙝𝙚 𝙧𝙚𝙖𝙡 𝙟𝙤𝙗: 𝙎𝙩𝙚𝙥 𝙛𝙤𝙪𝙧...")
-        await step4_create_cloud_run(page, project_id, authuser, image)
-        
-        # الخطوة 5 (الرابط)
-        await context.bot.send_message(chat_id=chat_id, text="⏳𝙬𝙖𝙞𝙩, 𝙟𝙪𝙨𝙩 𝙤𝙣𝙚 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚...")
-        final_url = await step5_get_deployed_url(page)        
-        domain = extract_domain_from_service_url(final_url)
-        
-        # الرسالة النهائية
-        await context.bot.send_message(chat_id=chat_id, text=f"✅ **𝙃𝙚𝙧𝙚 𝙮𝙤𝙪 𝙜𝙤 𝙗𝙧𝙤**\n\n 𝙙𝙤𝙢𝙖𝙞𝙣 :\n {final_url}")
-        
-        vless_result = VLESS_TEMPLATE.format(domain=domain)
-        await context.bot.send_message(chat_id=chat_id, text=f"📋 VLESS:\n`{vless_result}`", parse_mode="Markdown")
-        
-    except PlaywrightTimeoutError as e:
-        if page:
-            await handle_error(page, context, chat_id, "انتهى وقت الانتظار (Timeout)", "تأخر التحويل، قد يكون الحساب محذوفاً أو الرابط غير صالح.")
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=f"❌ Timeout: {str(e)[:500]}")
-    except Exception as e:
-        if page:
-            await handle_error(page, context, chat_id, "خطأ عام", str(e))
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=f"❌ Error: {str(e)[:500]}")
+                await status_msg.delete()
+            except Exception:
+                pass
+
     finally:
-        await browser.close()
+        try:
+            await page.close()
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "project_id": project_id,
+        "authuser": authuser,
+        "final_url": final_url,
+        "domain": domain,
+        "region": region,
+        "flag": flag,
+    }
