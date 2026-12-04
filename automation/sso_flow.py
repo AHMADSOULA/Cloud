@@ -16,7 +16,9 @@ VLESS_TEMPLATE = (
     "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
 )
 
-class LoginFailedError(Exception): pass
+# 🔥 استثناء مخصص لاكتشاف الحساب المحذوف
+class AccountExpiredError(Exception): pass
+class OtherLoginError(Exception): pass
 
 async def block_heavy_resources(route):
     if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
@@ -60,15 +62,14 @@ def get_current_domain(page):
     except: return ""
 
 async def check_google_error(page):
-    """فحص سريع للبحث عن رسائل الحساب المحذوف أو المعطل من جوجل"""
+    """فحص دقيق للبحث عن رسائل الحساب المحذوف أو غير الموجود"""
     try:
         body_text = await page.locator("body").inner_text()
-        # إذا وجدنا أي من هذه الرسائل، نعتبرها مشكلة في الحساب
         if "Couldn't find your Google Account" in body_text or \
            "Your account has been disabled" in body_text or \
            "Account deleted" in body_text or \
-           "تم حذف الحساب" in body_text or \
-           "الحساب محذوف" in body_text:
+           "تعذر العثور على حساب" in body_text or \
+           "تم حذف الحساب" in body_text:
             return True
     except:
         pass
@@ -130,36 +131,34 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                 # 1. الإيميل يتملأ تلقائياً، نضغط Next فقط
                 next_btn = page.get_by_role("button", name=re.compile("Next", re.I))
                 if await next_btn.is_visible(timeout=5000):
-                    await update_msg(status_msg, "⏭️ <b>تم تعبئة الإيميل، جاري الضغط على Next...</b>")
+                    await update_msg(status_msg, "⏭️ <b>جاري التحقق من الإيميل...</b>")
                     await next_btn.click()
                     await page.wait_for_timeout(3000) # انتظار رد جوجل
+                    
                     await admin_shot(page, context, "بعد الضغط على Next (الإيميل)")
 
-                    # 🔥 الفحص الجديد: هل ظهرت رسالة خطأ (حساب محذوف/غير موجود)؟
+                    # 🔥 الفحص الجديد: هل ظهرت رسالة (حساب غير موجود)؟
                     if await check_google_error(page):
-                        raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+                        raise AccountExpiredError()
 
                 # 2. انتظار صفحة كلمة السر أو رسالة الخطأ
                 pwd_input = page.locator('input[type="password"]')
                 password_shown = False
                 
-                # ننتظر 15 ثانية، نفحص فيها إذا ظهرت كلمة السر أو ظهر خطأ
-                for _ in range(15):
+                for _ in range(15): # فحص كل ثانية لمدة 15 ثانية
                     await asyncio.sleep(1)
                     if await check_google_error(page):
-                        raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+                        raise AccountExpiredError()
                     if await pwd_input.is_visible():
                         password_shown = True
                         break
                 
                 if password_shown:
                     await admin_shot(page, context, "صفحة كلمة السر ظهرت")
-                    # هل كلمة السر موجودة في الرابط؟
                     pwd_match = re.search(r'password=([^&]+)', sso_url)
                     pwd = pwd_match.group(1) if pwd_match else None
 
                     if not pwd:
-                        # 🔥 طلب كلمة السر من المستخدم
                         user_context.user_data['password_event'] = asyncio.Event()
                         user_context.user_data['waiting_for_password'] = True
                         user_context.user_data['password_value'] = None
@@ -169,7 +168,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         try:
                             await asyncio.wait_for(user_context.user_data['password_event'].wait(), timeout=180)
                         except asyncio.TimeoutError:
-                            raise LoginFailedError("انتهت مهلة انتظار كلمة السر (3 دقائق).")
+                            raise OtherLoginError("انتهت مهلة انتظار كلمة السر (3 دقائق).")
                             
                         pwd = user_context.user_data.get('password_value')
                         user_context.user_data['waiting_for_password'] = False
@@ -187,9 +186,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         await page.wait_for_timeout(4000)
                         await admin_shot(page, context, "بعد إدخال كلمة السر")
                         
-                        # فحص إضافي بعد كلمة السر
                         if await check_google_error(page):
-                            raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+                            raise AccountExpiredError()
 
             # 3. التحقق النهائي من الدخول
             await update_msg(status_msg, "⏳ <b>جاري التحقق من لوحة التحكم...</b>")
@@ -197,9 +195,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
             for _ in range(20):
                 await asyncio.sleep(1)
                 
-                # فحص الخطأ أثناء الانتظار
                 if await check_google_error(page):
-                    raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+                    raise AccountExpiredError()
 
                 domain = get_current_domain(page)
                 if "console.cloud.google.com" == domain:
@@ -211,15 +208,22 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                     await step2_tos_and_country(page)
 
             if not logged_in:
-                raise LoginFailedError("الرابط منتهي الصلاحية أو كلمة السر غير صحيحة.")
+                raise OtherLoginError("انتهت المهلة أو أن كلمة السر غير صحيحة.")
                 
-        except LoginFailedError as e:
+        except AccountExpiredError:
+            # 🔥 هذه هي الرسالة المخصصة التي طلبتها (كبيرة وواضحة)
             error_html = (
-                "<b><u>❌ توقف التنفيذ في مرحلة الدخول:</u></b>\n\n"
-                f"<b><i><code>{str(e)}</code></i></b>"
+                "🚨 <b><u>تنبيه هام جداً:</u></b> 🚨\n\n"
+                "<b><i>لقد انتهت صلاحية حساب وتم حذفه، يرجى إعادة إرسال حساب جديد وغير منتهي الصلاحية ليشتغل معك بوت ونشر Cloud Run.</i></b>"
             )
             await update_msg(status_msg, error_html, parse_mode="HTML")
             return False, None, None, 0
+            
+        except OtherLoginError as e:
+            error_html = f"<b><u>❌ توقف التنفيذ في مرحلة الدخول:</u></b>\n\n<b><i><code>{str(e)}</code></i></b>"
+            await update_msg(status_msg, error_html, parse_mode="HTML")
+            return False, None, None, 0
+            
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
             return False, None, None, 0
