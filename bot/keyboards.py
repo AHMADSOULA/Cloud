@@ -1,26 +1,23 @@
 # bot/keyboards.py
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-def main_menu(is_admin: bool = False):
+def main_menu(is_admin=False):
     rows = [
-        [InlineKeyboardButton("📊 حالتي", callback_data="status")],
+        [InlineKeyboardButton("🚀 نشر خدمة (3 نقاط)", callback_data="deploy")],
+        [InlineKeyboardButton("🖼️ تغيير الحاوية", callback_data="set_image")],
+        [InlineKeyboardButton("📊 نقاطي", callback_data="my_points")],
+        [InlineKeyboardButton("👥 دعوة صديق (3 نقاط)", callback_data="invite")],
+        [InlineKeyboardButton("📢 القنوات (نقاط مجانية)", callback_data="channels")],
     ]
     if is_admin:
-        rows.append([InlineKeyboardButton("⚙️ ADMIN", callback_data="admin")])
+        rows.append([InlineKeyboardButton("⚙️ لوحة الإدارة", callback_data="admin")])
     return InlineKeyboardMarkup(rows)
 
 def admin_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 إحصائيات بوت", callback_data="admin_stats")],
-        [InlineKeyboardButton("👥 مستخدمين حالياً", callback_data="admin_users")],
-        [InlineKeyboardButton("🚫 محظورين من بوت", callback_data="admin_banned")],
-        [InlineKeyboardButton("📋 قائمة طلبات استخدام", callback_data="admin_requests")],
-        [InlineKeyboardButton("⚡ زيادة سرعة مستخدم", callback_data="admin_priority")],
-        [InlineKeyboardButton("🔨 حضر مستخدم عبر ID", callback_data="admin_ban")],
-        [InlineKeyboardButton("✅ إعطاء صلاحية عبر ID", callback_data="admin_grant")],
-        [InlineKeyboardButton("⏸️ توقيف/تشغيل مستخدم", callback_data="admin_pause")],
-        [InlineKeyboardButton("📢 إرسال رسالة إلى مستخدمين", callback_data="admin_broadcast")],
-        [InlineKeyboardButton("⛔ إيقاف البوت عن الجميع", callback_data="admin_stop_all")],
-        [InlineKeyboardButton("▶️ تشغيل البوت للجميع", callback_data="admin_start_all")],
+        [InlineKeyboardButton("➕ إضافة قناة", callback_data="admin_add_channel")],
+        [InlineKeyboardButton("➕ إضافة نقاط لمستخدم", callback_data="admin_add_points")],
+        [InlineKeyboardButton("🚫 حظر مستخدم", callback_data="admin_ban")],
+        [InlineKeyboardButton("📢 رسالة جماعية", callback_data="admin_broadcast")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="back_main")],
     ])
