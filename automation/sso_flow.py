@@ -44,11 +44,8 @@ async def step2_tos_and_country(page):
     """التعامل القوي جداً مع نافذة الشروط (TOS) وإجبارها على الاختفاء"""
     dialog = page.locator("mat-dialog-container")
     try:
-        # 1. كشف النافذة
         if await dialog.is_visible(timeout=4000):
             log.info("⏳ تم اكتشاف نافذة الشروط. جاري المعالجة...")
-            
-            # 2. التمرير داخل النافذة لضمان ظهور المربع
             await page.evaluate("""
                 const dialog = document.querySelector('mat-dialog-container');
                 if (dialog) {
@@ -58,7 +55,6 @@ async def step2_tos_and_country(page):
             """)
             await asyncio.sleep(1)
 
-            # 3. النقر على مربع الاختيار (بأكثر من طريقة لضمان النجاح)
             try:
                 checkbox = dialog.get_by_role("checkbox")
                 if await checkbox.count() > 0:
@@ -67,9 +63,8 @@ async def step2_tos_and_country(page):
                     await dialog.locator("text='I agree'").first.click(force=True)
             except: pass
             
-            await asyncio.sleep(1.5) # انتظار Angular لتفعيل الزر
+            await asyncio.sleep(1.5)
 
-            # 4. النقر على زر الموافقة بعد التأكد من تفعيله
             agree_btn = dialog.get_by_role("button", name=re.compile("Agree and continue", re.I))
             if await agree_btn.count() > 0:
                 try:
@@ -77,7 +72,6 @@ async def step2_tos_and_country(page):
                 except: pass
                 await agree_btn.click(force=True)
             
-            # 5. أهم خطوة: الانتظار حتى تختفي النافذة تماماً من الـ DOM
             await dialog.wait_for(state="hidden", timeout=10000)
             await asyncio.sleep(1) 
             log.info("✅ تمت الموافقة واختفاء النافذة.")
@@ -131,7 +125,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
 
-        # --- المرحلة 2: تفعيل API ---
+        # --- المرحلة 2: تفعيل API (مُحسّنة) ---
         api_success = False
         try:
             await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
@@ -141,20 +135,27 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             for attempt in range(3): # 3 محاولات
                 await step2_tos_and_country(page) # إغلاق الشروط أولاً
                 
+                # 🔥 التحقق من أن API مفعل مسبقاً (نبحث عن أي دليل على التفعيل)
                 manage_btn = page.get_by_role("button", name="Manage")
-                disable_api_text = page.get_by_text("Disable API")
+                disable_api_btn = page.get_by_role("button", name="Disable API") 
+                disable_text = page.get_by_text("Disable API")
+                api_enabled_text = page.get_by_text("API Enabled")
 
-                # إذا كان مفعلاً بالفعل
-                if await manage_btn.is_visible(timeout=2000) or await disable_api_text.is_visible(timeout=1000):
+                # إذا وجدنا أي من هذه العناصر، يعني API مفعل
+                if await manage_btn.is_visible(timeout=2000) or \
+                   await disable_api_btn.is_visible(timeout=1000) or \
+                   await disable_text.is_visible(timeout=1000) or \
+                   await api_enabled_text.is_visible(timeout=1000):
                     api_success = True
                     break
 
+                # إذا لم يكن مفعلاً، نبحث عن زر Enable وننقر عليه
                 enable_btn = page.get_by_role("button", name="Enable")
                 if await enable_btn.is_visible(timeout=5000):
                     await enable_btn.click(force=True)
-                    await page.wait_for_timeout(3000)
+                    await page.wait_for_timeout(3000) # انتظار أطول قليلاً
                     
-                    # إغلاق نافذة الخطأ إن ظهرت
+                    # 🔥 إغلاق أي نافذة خطأ قد تظهر بعد النقر
                     error_dialog = page.locator("mat-dialog-container", has_text="Error enabling API")
                     if await error_dialog.is_visible(timeout=3000):
                         log.warning("⚠️ ظهر خطأ تفعيل API، جاري إغلاقه...")
@@ -162,9 +163,9 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                         await page.wait_for_timeout(1000)
                         continue 
                     
-                    # التحقق من نجاح التفعيل
+                    # 🔥 انتظار ظهور أي دليل على التفعيل
                     try:
-                        await expect(manage_btn.or_(disable_api_text)).to_be_visible(timeout=15000)
+                        await expect(manage_btn.or_(disable_text).or_(api_enabled_text)).to_be_visible(timeout=20000) # زيادة المهلة
                         api_success = True
                         break
                     except:
