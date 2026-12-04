@@ -5,7 +5,7 @@ import re
 import time
 from urllib.parse import urlparse, parse_qs
 from utils.logger import get_logger
-from playwright.async_api import expect
+from playwright.async_api import expect, TimeoutError as PlaywrightTimeoutError
 
 log = get_logger("SSOFlow")
 
@@ -16,75 +16,21 @@ VLESS_TEMPLATE = (
 )
 
 async def update_msg(msg, text):
-    try:
-        await msg.edit_text(text, parse_mode="Markdown")
-    except Exception:
-        pass
+    try: await msg.edit_text(text, parse_mode="Markdown")
+    except Exception: pass
 
 async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
-    """ترسل صورة للشاشة مع سبب الخطأ الدقيق"""
     try:
         img_bytes = await page.screenshot(full_page=True, timeout=5000)
         caption = f"❌ **توقف التنفيذ في مرحلة: {step_name}**\n\n🔍 **سبب الخطأ:**\n`{str(error_msg)[:800]}`"
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
-    except Exception as e:
+    except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:500]}`", parse_mode="Markdown")
-
-async def step2_tos_and_country(page):
-    """
-    التعامل القوي مع نافذة الشروط (TOS) لضمان اختفائها قبل المتابعة.
-    يعتمد على استراتيجيات مجربة للتعامل مع نوافذ Google المنبثقة.
-    """
-    try:
-        # 1. كشف نافذة الشروط باستخدام المحدد الدقيق
-        dialog_selector = "div.mat-mdc-dialog-content"
-        if await page.locator(dialog_selector).is_visible(timeout=3000):
-            log.info("⏳ تم اكتشاف نافذة الشروط (TOS). جاري التمرير والنقر...")
-            
-            # 2. التمرير لأسفل النافذة (لضمان ظهور مربع الاختيار)
-            try:
-                await page.evaluate(f"document.querySelector('{dialog_selector}').scrollTop = document.querySelector('{dialog_selector}').scrollHeight")
-                await asyncio.sleep(0.5)
-            except: pass
-
-            # 3. النقر على مربع الاختيار (استخدام mat-checkbox)
-            checkbox = page.locator("mat-checkbox").first
-            if await checkbox.count() > 0:
-                await checkbox.click(force=True)
-            else:
-                # محاولة احتياطية: البحث عن input مخفي
-                await page.locator("input[type='checkbox']").first.click(force=True)
-            
-            # 4. الانتظار حتى يتفعل زر "Agree and continue"
-            await asyncio.sleep(2) # وقت كافٍ لتفعيل الزر بعد التحديد
-
-            # 5. إجبار زر الموافقة على النقر (حتى لو كان معطلاً، نفعله بالقوة)
-            await page.evaluate("""
-                () => {
-                    const btns = Array.from(document.querySelectorAll('button'));
-                    const agree = btns.find(b => b.innerText.includes('Agree and continue'));
-                    if (agree) {
-                        agree.disabled = false; // إجبار التفعيل
-                        agree.click(); // النقر
-                    }
-                }
-            """)
-            
-            # 6. 🔥 أهم خطوة: الانتظار حتى تختفي النافذة تماماً
-            log.info("⏳ في انتظار اختفاء نافذة الشروط...")
-            await page.wait_for_selector(dialog_selector, state="hidden", timeout=15000)
-            await asyncio.sleep(1) # تأخير بسيط لضمان تحميل العناصر خلف النافذة
-            log.info("✅ تمت الموافقة على الشروط واختفاء النافذة.")
-    except Exception as e:
-        log.warning(f"⚠️ لم يتم العثور على نافذة الشروط أو حدث خطأ أثناء إغلاقها: {e}")
-        pass
-
-# ... (باقي الدوال: step1_welcome_screen، extract_project_id، run_sso_flow)
 
 async def step1_welcome_screen(page):
     try: await page.wait_for_load_state("networkidle", timeout=8000)
     except: pass
-    await page.wait_for_timeout(1500)    
+    await page.wait_for_timeout(1500)
     await page.keyboard.press("Enter")
     await page.keyboard.press("End")
     try:
@@ -93,12 +39,62 @@ async def step1_welcome_screen(page):
             await button.click(force=True)
     except: pass
 
+async def step2_tos_and_country(page):
+    """
+    التعامل القوي مع نافذة الشروط (TOS) وإجبارها على الاختفاء قبل المتابعة.
+    """
+    dialog_selector = "div.mat-mdc-dialog-content"
+    try:
+        # 1. كشف النافذة
+        if await page.locator(dialog_selector).is_visible(timeout=3000):
+            log.info("⏳ تم اكتشاف نافذة الشروط. جاري المعالجة...")
+            
+            # 2. التمرير داخل النافذة
+            try:
+                await page.evaluate(f"""
+                    const d = document.querySelector('{dialog_selector}');
+                    if (d) d.scrollTop = d.scrollHeight;
+                """)
+                await asyncio.sleep(0.5)
+            except: pass
+
+            # 3. النقر على مربع الاختيار عبر JavaScript
+            await page.evaluate("""
+                () => {
+                    const cb = document.querySelector('mat-checkbox');
+                    if (cb && cb.getAttribute('aria-checked') !== 'true') {
+                        cb.click();
+                    }
+                }
+            """)
+            await asyncio.sleep(1.5) # انتظار تفعيل الزر
+
+            # 4. إجبار زر الموافقة على النقر
+            await page.evaluate("""
+                () => {
+                    const btns = Array.from(document.querySelectorAll('button'));
+                    const agree = btns.find(b => b.innerText.includes('Agree and continue'));
+                    if (agree) {
+                        agree.disabled = false;
+                        agree.click();
+                    }
+                }
+            """)
+
+            # 5. 🔥 أهم خطوة: الانتظار حتى تختفي النافذة تماماً
+            log.info("⏳ في انتظار اختفاء نافذة الشروط...")
+            await page.wait_for_selector(dialog_selector, state="hidden", timeout=15000)
+            await asyncio.sleep(1)
+            log.info("✅ تمت الموافقة واختفاء النافذة.")
+    except Exception as e:
+        log.warning(f"⚠️ لم يتم العثور على نافذة الشروط أو حدث خطأ: {e}")
+
 def extract_project_id(url):
     match = re.search(r'(qwiklabs-gcp-[\w-]+)', url)
     return match.group(1) if match else None
 
 async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
-    start_time = time.time() 
+    start_time = time.time()
     project_id = extract_project_id(sso_url)
     if not project_id:
         await update_msg(status_msg, "❌ **الرابط غير صالح:** لا يوجد Project ID.")
@@ -112,7 +108,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         await update_msg(status_msg, "⚙️ **جاري تجهيز المتصفح...**")
         ctx = await browser.start()
         page = await ctx.new_page()
-        
+
         # --- المرحلة 1: الدخول ---
         try:
             await update_msg(status_msg, "🔄 **جاري فتح الرابط وتسجيل الدخول...**")
@@ -120,7 +116,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await step1_welcome_screen(page)
             
             logged_in = False
-            for _ in range(20): 
+            for _ in range(20):
                 await asyncio.sleep(1)
                 if "console.cloud.google.com" in page.url.lower():
                     logged_in = True
@@ -131,7 +127,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                 await step2_tos_and_country(page)
 
             if not logged_in:
-                raise Exception("انتهت مهلة الدخول (لم يتم التحويل إلى Google Cloud).")
+                raise Exception("انتهت مهلة الدخول.")
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
             return False, None, None, 0
@@ -139,23 +135,44 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         await step2_tos_and_country(page)
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
-        
-        # --- المرحلة 2: تفعيل API ---
+
+        # --- المرحلة 2: تفعيل API (مع معالجة خطأ Error enabling API) ---
         try:
             await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded")
             
-            # 🔥 استدعاء دالة الشروط بقوتها الجديدة قبل البحث عن الأزرار
-            await step2_tos_and_country(page)
-            
+            # محاولة تفعيل API
             enable_btn = page.get_by_role("button", name="Enable")
             manage_btn = page.get_by_role("button", name="Manage")
             
-            await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=20000) # زيادة المهلة قليلاً
-            if await enable_btn.is_visible():
-                await enable_btn.click(force=True)
-                await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=30000)
+            for attempt in range(2): # محاولتان
+                await step2_tos_and_country(page) # إغلاق أي شروط
+                
+                if await enable_btn.is_visible():
+                    await enable_btn.click(force=True)
+                    await page.wait_for_timeout(2000)
+                    
+                    # التحقق من وجود خطأ "Error enabling API"
+                    error_dialog = page.locator("text='Error enabling API'")
+                    if await error_dialog.is_visible(timeout=3000):
+                        log.warning("⚠️ ظهر خطأ تفعيل API، جاري إغلاقه وإعادة المحاولة...")
+                        await page.evaluate("""
+                            () => {
+                                const closeBtn = document.querySelector('button[aria-label="Close"]');
+                                if (closeBtn) closeBtn.click();
+                            }
+                        """)
+                        await page.wait_for_timeout(1000)
+                        await step2_tos_and_country(page) # إغلاق الشروط مرة أخرى
+                        continue # إعادة المحاولة
+                
+                # التحقق من نجاح التفعيل
+                if await manage_btn.is_visible(timeout=5000) or await page.get_by_text("Disable API").is_visible():
+                    break
+            else:
+                raise Exception("فشل تفعيل API بعد محاولتين.")
+                
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تفعيل API")
             return False, None, None, 0
@@ -166,8 +183,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
             await page.goto(run_url, wait_until="domcontentloaded")
             await page.wait_for_timeout(3000)
-            await step2_tos_and_country(page) # تأكيد إضافي
-            
+            await step2_tos_and_country(page)
+
             input_field = None
             locators = [
                 page.locator('input[aria-label="Container Image URL"]'),
@@ -178,29 +195,26 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                 if await loc.count() > 0 and await loc.first.is_visible():
                     input_field = loc.first
                     break
-                    
-            if not input_field:
+
+            if input_field:
+                await input_field.fill(image)
+            else:
                 label = page.get_by_text("Container Image URL").first
                 await label.click(force=True)
                 await page.wait_for_timeout(500)
                 await page.keyboard.type(image, delay=20)
-            else:
-                await input_field.click(force=True)
-                await page.wait_for_timeout(500)
-                await input_field.fill(image)
-            
+
             await page.wait_for_timeout(1000)
             await step2_tos_and_country(page)
-            
+
             await page.get_by_role("radio", name="Allow public access").click(force=True)
             await page.get_by_role("radio", name="Instance-based").click(force=True)
             try: await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
             except: pass
-            
+
             await page.keyboard.press("End")
             await page.wait_for_timeout(500)
             await page.get_by_role("button", name="Create").click(force=True)
-            
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تعبئة الحقول والإنشاء")
             return False, None, None, 0
@@ -209,19 +223,17 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         try:
             await update_msg(status_msg, "⏳ **تم الإرسال، جاري انتظار رابط النشر (قد يستغرق دقيقة)...**")
             link_locator = page.locator('a[href*="run.app"]')
-            await link_locator.wait_for(state="visible", timeout=180000) 
+            await link_locator.wait_for(state="visible", timeout=180000)
             final_url = await link_locator.get_attribute("href")
             domain = final_url.replace("https://", "").split("/")[0]
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "انتظار رابط النشر")
             return False, None, None, 0
-        
-        # حساب الوقت
+
         duration_sec = int(time.time() - start_time)
         duration_str = f"{duration_sec // 60} دقيقة و {duration_sec % 60} ثانية" if duration_sec >= 60 else f"{duration_sec} ثانية"
-        
         return True, final_url, domain, duration_str
-        
+
     except Exception as e:
         if page:
             await send_error_screenshot(page, context, chat_id, e, "خطأ غير متوقع")
