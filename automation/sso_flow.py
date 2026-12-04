@@ -16,20 +16,23 @@ VLESS_TEMPLATE = (
     "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
 )
 
-# 🔥 دالة حظر الموارد الثقيلة (صور، css، خطوط) لتسريع المتصفح
+# 🔥 استثناءات مخصصة لمعرفة متى نرسل صورة ومتى لا نرسل
+class LoginFailedError(Exception): pass
+class AccountDeletedError(Exception): pass
+
 async def block_heavy_resources(route):
+    """حظر الصور والملفات الثقيلة لتسريع المتصفح وتخفيف الرام"""
     if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
         await route.abort()
     else:
         await route.continue_()
 
 async def update_msg(msg, text):
-    try: 
-        await msg.edit_text(text, parse_mode="Markdown")
-    except Exception: 
-        pass
+    try: await msg.edit_text(text, parse_mode="Markdown")
+    except Exception: pass
 
 async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
+    """ترسل صورة للشاشة مع سبب الخطأ"""
     try:
         await asyncio.sleep(0.5) 
         # صورة بحجم الشاشة فقط لسرعة الإرسال
@@ -99,30 +102,51 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         await update_msg(status_msg, "⚙️ **جاري تجهيز المتصفح...**")
         ctx = await browser.start()
         page = await ctx.new_page()
-        
-        # 🔥 تفعيل حظر الصور والملفات الثقيلة لتسريع التصفح
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول ---
+        # --- المرحلة 1: الدخول (سريعة جداً مع اكتشاف الأخطاء) ---
         try:
             await update_msg(status_msg, "🔄 **جاري الدخول...**")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
             await step1_welcome_screen(page)
             
             logged_in = False
-            for _ in range(20):
+            # ننتظر 15 ثانية كحد أقصى للدخول
+            for _ in range(15):
                 await asyncio.sleep(1)
-                if "console.cloud.google.com" in page.url.lower():
+                url = page.url.lower()
+                
+                # إذا دخلنا لوحة التحكم
+                if "console.cloud.google.com" in url:
                     logged_in = True
                     break
-                body = await page.locator("body").inner_text()
-                if "Email or phone" in body or "Account deleted" in body:
-                    raise Exception("الحساب محذوف أو الرابط غير صالح.")
+                    
+                try:
+                    body = await page.locator("body").inner_text(timeout=1000)
+                except:
+                    body = ""
+                
+                # اكتشاف الحساب المحذوف
+                if "Account deleted" in body or "تم حذف الحساب" in body:
+                    raise AccountDeletedError("الحساب محذوف أو تم إغلاقه.")
+                
+                # اكتشاف البقاء في صفحة تسجيل الدخول
+                if "accounts.google.com" in url or "Sign in" in body or "Email or phone" in body:
+                    await asyncio.sleep(2) # نعطيه فرصة للتحويل التلقائي
+                    if "console.cloud.google.com" not in page.url.lower():
+                        raise LoginFailedError("الرابط غير صالح أو يتطلب تسجيل دخول (التوكن منتهي).")
+                        
                 await step2_tos_and_country(page)
 
             if not logged_in:
-                raise Exception("انتهت مهلة الدخول.")
+                raise LoginFailedError("انتهت مهلة الدخول، لم يتم التحويل للوحة التحكم.")
+                
+        except (AccountDeletedError, LoginFailedError) as e:
+            # 🔥 هنا لا نرسل صورة، فقط رسالة سريعة وإغلاق
+            await update_msg(status_msg, f"❌ **توقف التنفيذ:**\n{str(e)}")
+            return False, None, None, 0
         except Exception as e:
+            # أي خطأ آخر في الدخول يرسل صورة
             await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
             return False, None, None, 0
 
@@ -209,7 +233,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await page.wait_for_timeout(300)
             await page.get_by_role("button", name="Create").click(force=True)
             
-            # 🔥 صورة للأدمن فقط
+            # صورة للأدمن فقط
             await asyncio.sleep(1.5)
             admin_img = await page.screenshot(full_page=False)
             await context.bot.send_photo(
@@ -250,7 +274,9 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
 
     except Exception as e:
         if page:
-            await send_error_screenshot(page, context, chat_id, e, "خطأ")
+            await send_error_screenshot(page, context, chat_id, e, "خطأ غير متوقع")
         return False, None, None, 0
     finally:
+        # 🔥 إغلاق سريع للمتصفح لتحرير الرام
+        if page: await page.close()
         await browser.close()
