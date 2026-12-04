@@ -17,7 +17,6 @@ VLESS_TEMPLATE = (
 async def send_step_shot(page, context, chat_id, text):
     """دالة تأخذ صورة وترسلها مع الرسالة"""
     try:
-        # إضافة وقت انتظار بسيط قبل التصوير لضمان تحميل الصفحة
         await page.wait_for_timeout(1000) 
         img_bytes = await page.screenshot(full_page=False, timeout=5000)
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=text, parse_mode="Markdown")
@@ -25,8 +24,20 @@ async def send_step_shot(page, context, chat_id, text):
         await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
 
 async def fast_handle_tos(page):
-    """تجاوز شروط الخدمة فوراً باستخدام الجافاسكريبت"""
+    """تجاوز شروط الخدمة (TOS) أو صفحة الترحيب (I understand)"""
     try:
+        # النزول لأسفل الصفحة لإظهار الأزرار المخفية
+        await page.keyboard.press("End")
+        await page.wait_for_timeout(1000)
+
+        # الضغط على "I understand" إذا كانت صفحة ترحيب
+        btn_understand = page.locator("text='I understand'")
+        if await btn_understand.is_visible(timeout=2000):
+            await btn_understand.click(force=True)
+            await page.wait_for_timeout(2000)
+            return
+
+        # الضغط على الشروط (Agree and continue) عبر الجافاسكريبت (أسرع)
         await page.evaluate("""
             () => {
                 const checkboxes = document.querySelectorAll('mat-checkbox, input[type="checkbox"]');
@@ -37,15 +48,14 @@ async def fast_handle_tos(page):
                 });
                 const btns = Array.from(document.querySelectorAll('button'));
                 const agree = btns.find(b => 
-                    b.innerText.includes('Agree and continue') || 
-                    b.innerText.includes('I understand')
+                    b.innerText.includes('Agree and continue')
                 );
                 if (agree && !agree.disabled) {
                     agree.click();
                 }
             }
         """)
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(1500)
     except Exception:
         pass
 
@@ -76,37 +86,45 @@ async def run_sso_flow(update, context, sso_url, image):
         
         # 1) فتح الرابط
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 1:** تم فتح الرابط، جاري الانتظار والتحقق...")
+        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 1:** جاري فتح الرابط والتحقق من الحساب...")
         
-        # 🛑 نظام الانتظار الذكي (فحص الرابط والصفحة)
+        # 🛑 نظام الانتظار الذكي للدخول الحقيقي
         logged_in = False
-        for i in range(20): # ننتظر حتى 20 ثانية
+        for i in range(25): # ننتظر حتى 25 ثانية
             await asyncio.sleep(1)
-            current_url = page.url.lower()
-
-            # إذا وصلنا للداشبورد الفعلي
-            if "console.cloud.google.com" in current_url:
-                logged_in = True
-                break
             
-            # إذا تحولنا لصفحة تسجيل دخول جوجل
-            if "accounts.google.com" in current_url:
-                await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الرابط غير صالح أو التوكن منتهي (يطلب تسجيل دخول).")
+            # 1. إذا تحولنا لصفحة تسجيل الدخول
+            if "accounts.google.com" in page.url.lower():
+                await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الرابط غير صالح أو الحساب محذوف (جوجل يطلب تسجيل الدخول).")
                 return
 
-            # فحص نص الصفحة للتأكد من عدم حذف الحساب
+            # 2. إذا كانت صفحة ترحيب (Welcome) أو شروط (TOS)
+            body_text = ""
+            try: body_text = await page.locator("body").inner_text()
+            except: pass
+
+            if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
+                await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الحساب محذوف أو تم إغلاقه.")
+                return
+
+            # النزول والموافقة على صفحة الترحيب إذا وجدت
+            if "Welcome to your new account" in body_text or "I understand" in body_text:
+                await fast_handle_tos(page)
+
+            # 3. التحقق الحقيقي من لوحة التحكم (نبحث عن شريط البحث أو القائمة)
             try:
-                body_text = await page.locator("body").inner_text()
-                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
-                    await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الحساب محذوف أو تم إغلاقه.")
-                    return
+                # إذا ظهر شريط البحث الخاص بجوجل كلاود أو زر Create Project
+                if await page.locator('input[placeholder*="Search"]').is_visible(timeout=1000) or \
+                   await page.get_by_role("button", name="Create project").is_visible(timeout=1000):
+                    logged_in = True
+                    break
             except: pass
 
         if not logged_in:
-            await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** انتهت المهلة ولم يتم التحويل إلى Google Cloud.")
+            await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** انتهت المهلة، لم نتمكن من الوصول إلى لوحة التحكم الحقيقية (الحساب محذوف أو الرابط غير صالح).")
             return
 
-        # نجح الدخول
+        # نجح الدخول الفعلي
         await send_step_shot(page, context, chat_id, "✅ **الخطوة 2:** تم الدخول للوحة التحكم بنجاح.")
         
         current_qs = parse_qs(urlparse(page.url).query)
@@ -115,7 +133,7 @@ async def run_sso_flow(update, context, sso_url, image):
         # 2) تفعيل API
         api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
         await page.goto(api_url, wait_until="domcontentloaded")
-        await fast_handle_tos(page)
+        await fast_handle_tos(page) # النزول والموافقة إن ظهرت شروط مجدداً
         
         enable_btn = page.get_by_role("button", name="Enable")
         manage_btn = page.get_by_role("button", name="Manage")
@@ -133,8 +151,8 @@ async def run_sso_flow(update, context, sso_url, image):
         # 3) إنشاء الخدمة
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000) # انتظار تحميل الصفحة
-        await fast_handle_tos(page)
+        await page.wait_for_timeout(3000)
+        await fast_handle_tos(page) # النزول والموافقة إن ظهرت شروط إنشاء الخدمة
         
         await send_step_shot(page, context, chat_id, "🚀 **الخطوة 5:** جاري تعبئة البيانات...")
         try:
