@@ -16,7 +16,6 @@ VLESS_TEMPLATE = (
     "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
 )
 
-# 🔥 استثناء مخصص لاكتشاف الحساب المحذوف
 class AccountExpiredError(Exception): pass
 class OtherLoginError(Exception): pass
 
@@ -60,25 +59,6 @@ def extract_project_id(url):
 def get_current_domain(page):
     try: return urlparse(page.url).netloc.lower()
     except: return ""
-
-# 🔥 الدالة المطورة: تبحث عن الخطأ كعنصر مرئي بدلاً من نص الصفحة
-async def check_google_error(page):
-    try:
-        # قائمة برسائل الخطأ المحتملة (بالإنجليزية والعربية)
-        errors = [
-            page.locator('text="Couldn\'t find your Google Account"'),
-            page.locator('text="تعذر العثور على حسابك في Google"'),
-            page.locator('text="Your account has been disabled"'),
-            page.locator('text="Account deleted"'),
-            page.locator('text="تم حذف الحساب"')
-        ]
-        # نفحص لمدة 0.5 ثانية فقط لكل رسالة
-        for err in errors:
-            if await err.first.is_visible(timeout=500):
-                return True
-    except:
-        pass
-    return False
 
 async def step2_tos_and_country(page):
     dialog = page.locator("mat-dialog-container")
@@ -126,7 +106,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         page = await ctx.new_page()
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول ---
+        # --- المرحلة 1: الدخول (مع الفحص الدقيق للتحويل) ---
         try:
             await update_msg(status_msg, "🔄 <b>جاري فتح الرابط...</b>")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
@@ -139,28 +119,27 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                     await update_msg(status_msg, "⏭️ <b>جاري التحقق من الإيميل...</b>")
                     await next_btn.click()
                     
-                    # انتظار قصير جداً لظهور الخطأ (أقل من ثانية)
-                    await page.wait_for_timeout(1500)
-                    await admin_shot(page, context, "بعد الضغط على Next (الإيميل)")
-
-                    # 🔥 الفحص الفوري: هل ظهرت رسالة (حساب غير موجود)؟
-                    if await check_google_error(page):
+                    # 🔥 الفحص الجديد والقاطع: ننتظر إما حقل كلمة السر أو رسالة خطأ
+                    pwd_input = page.locator('input[type="password"]')
+                    err1 = page.locator('text="Couldn\'t find your Google Account"').first
+                    err2 = page.locator('text="Your account has been disabled"').first
+                    err3 = page.locator('text="Account deleted"').first
+                    
+                    try:
+                        # ننتظر حتى 15 ثانية
+                        # إذا لم تتحول الصفحة لحقل كلمة السر ولم تظهر رسالة خطأ، سيحدث Timeout
+                        await expect(pwd_input.or_(err1).or_(err2).or_(err3)).to_be_visible(timeout=15000)
+                    except PlaywrightTimeoutError:
+                        # إذا مرت 15 ثانية ولم يحدث أي تحول، نعتبرها جلسة منتهية أو معلقة
                         raise AccountExpiredError()
 
-                # 2. انتظار صفحة كلمة السر أو رسالة الخطأ
-                pwd_input = page.locator('input[type="password"]')
-                password_shown = False
-                
-                for _ in range(15): # فحص كل ثانية
-                    await asyncio.sleep(1)
-                    if await check_google_error(page):
+                    # الآن نتحقق من السبب
+                    if await err1.is_visible() or await err2.is_visible() or await err3.is_visible():
                         raise AccountExpiredError()
-                    if await pwd_input.is_visible():
-                        password_shown = True
-                        break
-                
-                if password_shown:
+                        
+                    # إذا وصلنا هنا، يعني أن حقل كلمة السر ظهر بنجاح
                     await admin_shot(page, context, "صفحة كلمة السر ظهرت")
+                    
                     pwd_match = re.search(r'password=([^&]+)', sso_url)
                     pwd = pwd_match.group(1) if pwd_match else None
 
@@ -189,11 +168,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         else:
                             await page.keyboard.press("Enter")
                         
-                        await page.wait_for_timeout(3000)
+                        await page.wait_for_timeout(4000)
                         await admin_shot(page, context, "بعد إدخال كلمة السر")
-                        
-                        if await check_google_error(page):
-                            raise AccountExpiredError()
 
             # 3. التحقق النهائي من الدخول
             await update_msg(status_msg, "⏳ <b>جاري التحقق من لوحة التحكم...</b>")
@@ -201,9 +177,6 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
             for _ in range(20):
                 await asyncio.sleep(1)
                 
-                if await check_google_error(page):
-                    raise AccountExpiredError()
-
                 domain = get_current_domain(page)
                 if "console.cloud.google.com" == domain:
                     logged_in = True
@@ -217,7 +190,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                 raise OtherLoginError("انتهت المهلة أو أن كلمة السر غير صحيحة.")
                 
         except AccountExpiredError:
-            # 🔥 الرسالة المخصصة التي طلبتها (كبيرة وواضحة جداً)
+            # 🔥 الرسالة المخصصة (كبيرة وواضحة)
             error_html = (
                 "🚨 <b><u>تنبيه هام جداً:</u></b> 🚨\n\n"
                 "<b><i>لقد انتهت صلاحية حساب وتم حذفه يرجى اعادة ارسال حساب جديد وغير منتهي صلاحية لي يشتغل معك بوت ونشر cloud run</i></b>"
