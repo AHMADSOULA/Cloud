@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlparse, parse_qs
 from utils.logger import get_logger
-from playwright.async_api import expect
+from playwright.async_api import expect, TimeoutError as PlaywrightTimeoutError
 
 log = get_logger("SSOFlow")
 
@@ -14,231 +14,193 @@ VLESS_TEMPLATE = (
     "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
 )
 
-async def send_msg(context, chat_id, text):
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=text)
-    except Exception:
-        pass
-
-async def handle_step_error(page, context, chat_id, step_name, error_msg):
-    """دالة التوقف الفوري وأخذ صورة عند حدوث خطأ"""
-    safe_error = str(error_msg)[:300]
+async def handle_error(page, context, chat_id, step_name, error_msg):
+    """دالة التقاط الصورة وإرسال سبب الخطأ (كما في GC.py)"""
+    safe_error = str(error_msg)[:900] + "\n... (تم تقصير الرسالة)" if len(str(error_msg)) > 800 else str(error_msg)
     shot_path = f"/tmp/err_{step_name}_{chat_id}.png"
     try:
         await page.screenshot(path=shot_path, full_page=True)
-        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف التنفيذ في مرحلة: {step_name}\nالسبب: {safe_error}")
+        await context.bot.send_message(
+            chat_id=chat_id, 
+            text=f"❌ حدث خطأ في مرحلة:\n**{step_name}**\n\nتفاصيل الخطأ:\n`{safe_error}`",
+            parse_mode="Markdown"
+        )
         with open(shot_path, "rb") as f:
             await context.bot.send_photo(chat_id=chat_id, photo=f)
         if os.path.exists(shot_path): os.remove(shot_path)
-    except Exception:
-        await context.bot.send_message(chat_id=chat_id, text=f"⚠️ توقف في {step_name} (تعذر أخذ صورة).")
+    except Exception as e:
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ حدث خطأ قاتل وما كدرت اخذ سكرين: {str(e)}")
 
-async def handle_tos(page):
-    """اكتشاف وإغلاق نافذة شروط الخدمة إذا كانت موجودة"""
-    # 1. البحث عن زر الموافقة
+def extract_project_id(url):
+    match = re.search(r'(qwiklabs-gcp-[\w-]+)', url)
+    return match.group(1) if match else None
+
+def extract_domain_from_service_url(service_url: str) -> str:
+    s = (service_url or "").strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        return urlparse(s).netloc.strip()
+    return s.replace("http://", "").replace("https://", "").split("/")[0].strip()
+
+# ═══════════════════════════════════════════
+# الخطوات الخمسة (نسخة من GC.py)
+# ═══════════════════════════════════════════
+
+async def step1_welcome_screen(page):
+    await page.wait_for_load_state("networkidle")
+    await page.wait_for_timeout(2000)    
+    await page.keyboard.press("Enter")
+    try:
+        button = page.locator("text='I understand'")
+        if await button.is_visible(timeout=3000):
+            await button.click(force=True)
+    except:
+        pass
+    await page.wait_for_load_state("networkidle")
+
+async def step2_tos_and_country(page):
     agree_btn = page.get_by_role("button", name="Agree and continue")
     try:
-        if await agree_btn.is_visible(timeout=3000):
-            log.info("⏳ تم اكتشاف نافذة الشروط، جاري الموافقة...")
-            checkboxes = page.get_by_role("checkbox")
-            if await checkboxes.count() >= 2:
-                await checkboxes.nth(0).click(force=True)
-                await asyncio.sleep(1)
-                await checkboxes.nth(1).click(force=True)
-            await agree_btn.click(force=True)
-            await page.wait_for_load_state("domcontentloaded")
-            await page.wait_for_timeout(1500)
-            log.info("✅ تمت الموافقة على الشروط")
-            return True
-    except Exception as e:
-        log.warning(f"⚠️ محاولة إغلاق TOS: {e}")
-    
-    # 2. إزالة أي نوافذ منبثقة حاجبة عبر JavaScript (خطة احتياطية)
-    try:
-        await page.evaluate("""
-            () => {
-                document.querySelectorAll('mat-dialog-container, .cdk-overlay-backdrop, .cdk-overlay-container').forEach(el => {
-                    el.style.display = 'none';
-                    el.remove();
-                });
-            }
-        """)
-        await page.wait_for_timeout(500)
+        await agree_btn.wait_for(state="visible", timeout=10000)
+        checkboxes = page.get_by_role("checkbox")
+        await checkboxes.nth(0).click(force=True)
+        await asyncio.sleep(1)
+        await checkboxes.nth(1).click(force=True)
+        await agree_btn.click(force=True)
+        await page.wait_for_load_state("domcontentloaded")
     except Exception:
+        log.info("رسالة الشروط لم تظهر، تم التخطي تلقائياً.")
         pass
-    
-    return False
 
-async def fill_container_image_url(page, image):
-    """تعبئة حقل رابط الصورة بدقة"""
-    try:
-        locator = page.locator('input[aria-label="Container Image URL"]')
-        await locator.wait_for(state="visible", timeout=5000)
-        await locator.fill(image)
-        return True
-    except Exception: pass
+async def step3_enable_api(page, project_id, authuser):
+    api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
+    await page.goto(api_url, wait_until="domcontentloaded")
+    
+    enable_btn = page.get_by_role("button", name="Enable")
+    manage_btn = page.get_by_role("button", name="Manage")
+    disable_btn = page.get_by_text("Disable API") 
     
     try:
-        locator = page.get_by_label("Container Image URL", exact=False)
-        await locator.wait_for(state="visible", timeout=5000)
-        await locator.fill(image)
-        return True
-    except Exception: pass
+        await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
+        if await enable_btn.is_visible():
+            await enable_btn.click(force=True)
+            await expect(manage_btn.or_(disable_btn)).to_be_visible(timeout=60000)
+        elif await manage_btn.is_visible():
+            pass 
+    except Exception as e:
+        raise Exception(f"عطل في إيجاد زر تفعيل الـ API: {str(e)}")
+
+async def step4_create_cloud_run(page, project_id, authuser, image):
+    run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
+    await page.goto(run_url, wait_until="domcontentloaded")
+    await page.wait_for_timeout(5000)
     
     try:
-        locator = page.locator('mat-form-field', has_text="Container Image URL").locator('input')
-        await locator.wait_for(state="visible", timeout=5000)
-        await locator.fill(image)
-        return True
-    except Exception: pass
+        label = page.get_by_text("Container Image URL").first
+        await label.click(force=True)
+        await page.wait_for_timeout(500)
+        await page.keyboard.type(image, delay=50)
+    except Exception as e:
+        raise Exception(f"فشل في الضغط وكتابة الرابط: {str(e)}")
     
-    raise Exception("لم يتم العثور على حقل إدخال رابط الصورة.")
+    await page.wait_for_timeout(3000)
+    
+    try:
+        await page.get_by_role("radio", name="Allow public access").click(force=True)
+        await page.get_by_role("radio", name="Instance-based").click(force=True)
+        try:
+            await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
+        except:
+            pass
+        await page.keyboard.press("End")
+        await page.wait_for_timeout(1000)
+        create_btn = page.get_by_role("button", name="Create")
+        await create_btn.click(force=True)
+    except Exception as e:
+        raise Exception(f"فشل في اختيار الإعدادات أو ضغط Create: {str(e)}")
+
+async def step5_get_deployed_url(page):
+    link_locator = page.locator('a[href*="run.app"]')
+    await link_locator.wait_for(state="visible", timeout=120000) 
+    final_url = await link_locator.get_attribute("href")
+    return final_url
+
+# ═══════════════════════════════════════════
+# الدالة الرئيسية (نفس process_sso_link)
+# ═══════════════════════════════════════════
 
 async def run_sso_flow(update, context, sso_url, image):
     chat_id = update.effective_chat.id
-    project_id_match = re.search(r'(qwiklabs-gcp-[\w-]+)', sso_url)
-    project_id = project_id_match.group(1) if project_id_match else "Unknown"
-    
+    project_id = extract_project_id(sso_url)
+    if not project_id:
+        await context.bot.send_message(chat_id=chat_id, text="❌ Project ID في الرابط.")
+        return
+
     from automation.browser import StealthBrowser
     browser = StealthBrowser()
     page = None
-    
+
     try:
         ctx = await browser.start()
         page = await ctx.new_page()
         
-        # 1) فتح الرابط
-        await send_msg(context, chat_id, "...فتح رابط الطالب (1)")
+        # رسالة البداية
+        await context.bot.send_message(chat_id=chat_id, text="⏳𝙡𝙚𝙩 𝙢𝙚 𝙨𝙚𝙚 𝙬𝙝𝙖𝙩 𝙄 𝙘𝙖𝙣 𝙙𝙤...")
+        
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-
-        # التحقق من وجود كلمة سر
-        if "accounts.google.com" in page.url or await page.locator("input[type='password']").count() > 0:
-            if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
-                shot_path = f"/tmp/password_{chat_id}.png"
-                await page.screenshot(path=shot_path)
-                await send_msg(context, chat_id, "🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-                context.user_data['waiting_for_password'] = True
-                context.user_data['pending_sso_url'] = sso_url
-                context.user_data['password_screenshot'] = shot_path
-                return
-
-        # التعامل مع صفحة الترحيب (I understand)
+        
+        # الخطوة 1
+        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙎𝙩𝙚𝙥 𝙤𝙣𝙚...")
+        await step1_welcome_screen(page)
+        
+        await context.bot.send_message(chat_id=chat_id, text="⏳𝙩𝙖𝙠𝙞𝙣𝙜 𝙖 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚 𝙛𝙞𝙧𝙨𝙩...")
+        
+        # التحقق من الرابط (تم تعديله ليقبل dashboard العادي أو home/dashboard)
         try:
-            await page.wait_for_load_state("networkidle", timeout=10000)
-        except: pass
-        await page.wait_for_timeout(2000)    
-        await page.keyboard.press("Enter")
-        try:
-            btn = page.locator("text='I understand'")
-            if await btn.is_visible(timeout=3000):
-                await btn.click()
-        except: pass
-
-        # ⏳ انتظار التحويل للوحة التحكم
-        try:
-            await page.wait_for_url("**/home/dashboard**", timeout=45000)
-        except Exception:
-            body_text = ""
-            try: body_text = await page.locator("body").inner_text()
+            await page.wait_for_url(re.compile(r".*(/home/dashboard|/dashboard).*"), timeout=45000)
+        except PlaywrightTimeoutError:
+            # إذا فشل التحويل، نتحقق إذا كان الحساب محذوفاً لنرسل الصورة
+            try:
+                body_text = await page.locator("body").inner_text()
+                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
+                    raise Exception("الحساب محذوف أو تم إغلاقه.")
             except: pass
-            shot_path = f"/tmp/fail_login_{chat_id}.png"
-            await page.screenshot(path=shot_path, full_page=True)
-            if "Account deleted" in body_text or "account has been deleted" in body_text:
-                await send_msg(context, chat_id, "❌ الحساب محذوف أو تم إغلاقه.")
-            else:
-                await send_msg(context, chat_id, "⚠️ توقف في مرحلة الدخول: التوكن غير صالح أو لم يتم التحويل للوحة التحكم.")
-            with open(shot_path, "rb") as f:
-                await context.bot.send_photo(chat_id=chat_id, photo=f)
-            if os.path.exists(shot_path): os.remove(shot_path)
-            return
-
-        await send_msg(context, chat_id, "2 ✅")
+            raise
         
-        qs = parse_qs(urlparse(page.url).query)
-        authuser = qs.get('authuser', ['1'])[0]
-        await send_msg(context, chat_id, f"3 ✅ (Project: {project_id})")
+        current_qs = parse_qs(urlparse(page.url).query)
+        authuser = current_qs.get('authuser', ['1'])[0]
         
-        # 4) تفعيل Cloud Run API
-        await send_msg(context, chat_id, "4) تفعيل Cloud Run API...")
-        try:
-            api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
-            await page.goto(api_url, wait_until="domcontentloaded")
-            enable_btn = page.get_by_role("button", name="Enable")
-            manage_btn = page.get_by_role("button", name="Manage")
-            await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=15000)
-            if await enable_btn.is_visible():
-                await enable_btn.click()
-                await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=60000)
-            await send_msg(context, chat_id, "5 ✅ API مفعل")
-        except Exception:
-            await send_msg(context, chat_id, "5 ⚠️ API مؤكد، متابعة...")
-            
-        # 6) فتح Cloud Run
-        await send_msg(context, chat_id, "6) فتح Cloud Run...")
-        run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
-        await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000)
+        # الخطوة 2 (الشروط)
+        await context.bot.send_message(chat_id=chat_id, text=f"🔄𝙉𝙤𝙬 𝙨𝙩𝙚𝙥 𝙩𝙬𝙤...")
+        await step2_tos_and_country(page)
         
-        # 🔥 إغلاق نافذة TOS إن ظهرت بعد فتح الصفحة
-        await handle_tos(page)
-        await send_msg(context, chat_id, "7 ✅")
+        # الخطوة 3 (تفعيل API)
+        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙎𝙩𝙚𝙥 𝙩𝙝𝙧𝙚𝙚 𝙖𝙨 𝙛𝙖𝙨𝙩 𝙖𝙨 𝙄 𝙘𝙖𝙣 𝙗𝙧𝙤 ...")
+        await step3_enable_api(page, project_id, authuser)
         
-        # 8) تعبئة الحقول
-        await send_msg(context, chat_id, "8) تعبئة الحقول...")
-        try:
-            await fill_container_image_url(page, image)
-            await page.wait_for_timeout(1000)
-        except Exception as e:
-            await handle_step_error(page, context, chat_id, "تعبئة الحقول", e)
-            return
-            
-        await page.wait_for_timeout(2000)
-        await send_msg(context, chat_id, "9 ✅")
+        # الخطوة 4 (الإنشاء)
+        await context.bot.send_message(chat_id=chat_id, text="🔄 𝙣𝙤𝙬 𝙩𝙝𝙚 𝙧𝙚𝙖𝙡 𝙟𝙤𝙗: 𝙎𝙩𝙚𝙥 𝙛𝙤𝙪𝙧...")
+        await step4_create_cloud_run(page, project_id, authuser, image)
         
-        # 10) Create الخدمة
-        await send_msg(context, chat_id, "10) Create الخدمة...")
-        try:
-            # 🔥 أهم خطوة: إغلاق TOS فوراً قبل النقر على أي إعداد
-            await handle_tos(page)
-            await page.wait_for_timeout(1000)
-
-            # النقر على الراديو مع force=True لتجاوز أي عوائق
-            await page.get_by_role("radio", name="Allow public access").click(force=True, timeout=10000)
-            await page.get_by_role("radio", name="Instance-based").click(force=True, timeout=10000)
-            try: await page.get_by_role("button", name="Hide").click(timeout=2000)
-            except: pass
-            await page.keyboard.press("End")
-            await page.wait_for_timeout(1000)
-            await page.get_by_role("button", name="Create").click(force=True, timeout=10000)
-            await send_msg(context, chat_id, "11 ✅ Create")
-        except Exception as e:
-            await handle_step_error(page, context, chat_id, "Create الخدمة", e)
-            return
-            
-        # 12) انتظار رابط النشر
-        await send_msg(context, chat_id, "12) انتظار رابط النشر...")
-        try:
-            link_locator = page.locator('a[href*="run.app"]')
-            await link_locator.wait_for(state="visible", timeout=120000)
-            final_url = await link_locator.get_attribute("href")
-            domain = urlparse(final_url).netloc if final_url else final_url.replace("https://", "").split("/")[0]
-            
-            vless_link = VLESS_TEMPLATE.format(domain=domain)
-            success_msg = (
-                f"🎉 تم النشر!\n\n"
-                f"الرابط:\n{final_url}\n\n"
-                f"📋 VLESS:\n`{vless_link}`"
-            )
-            await send_msg(context, chat_id, success_msg)
-                    
-        except Exception as e:
-            await handle_step_error(page, context, chat_id, "انتظار رابط النشر", e)
-            return
-            
+        # الخطوة 5 (الرابط)
+        await context.bot.send_message(chat_id=chat_id, text="⏳𝙬𝙖𝙞𝙩, 𝙟𝙪𝙨𝙩 𝙤𝙣𝙚 𝙘𝙞𝙜𝙖𝙧𝙚𝙩𝙩𝙚...")
+        final_url = await step5_get_deployed_url(page)        
+        domain = extract_domain_from_service_url(final_url)
+        
+        # الرسالة النهائية
+        await context.bot.send_message(chat_id=chat_id, text=f"✅ **𝙃𝙚𝙧𝙚 𝙮𝙤𝙪 𝙜𝙤 𝙗𝙧𝙤**\n\n 𝙙𝙤𝙢𝙖𝙞𝙣 :\n {final_url}")
+        
+        vless_result = VLESS_TEMPLATE.format(domain=domain)
+        await context.bot.send_message(chat_id=chat_id, text=f"📋 VLESS:\n`{vless_result}`", parse_mode="Markdown")
+        
+    except PlaywrightTimeoutError as e:
+        if page:
+            await handle_error(page, context, chat_id, "انتهى وقت الانتظار (Timeout)", "تأخر التحويل، قد يكون الحساب محذوفاً أو الرابط غير صالح.")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Timeout: {str(e)[:500]}")
     except Exception as e:
         if page:
-            await handle_step_error(page, context, chat_id, "خطأ غير متوقع", e)
+            await handle_error(page, context, chat_id, "خطأ عام", str(e))
         else:
-            await send_msg(context, chat_id, f"⚠️ خطأ غير متوقع: {str(e)[:100]}")
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Error: {str(e)[:500]}")
     finally:
         await browser.close()
