@@ -62,7 +62,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
         return
         
-    await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ الآن...")
+    await update.message.reply_text("🚀 صاروخ! جاري التنفيذ بسرعة فائقة...")
     await process_cloud_run(update, context, sso_url)
 
 async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -87,7 +87,7 @@ async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             sso_url += f"?password={password}"
             
-    await update.message.reply_text("✅ تم استلام كلمة السر. جاري التنفيذ...")
+    await update.message.reply_text("✅ تم استلام كلمة السر. 🚀 جاري التنفيذ...")
     await process_cloud_run(update, context, sso_url)
     return True
 
