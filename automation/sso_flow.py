@@ -24,18 +24,21 @@ async def block_heavy_resources(route):
     else:
         await route.continue_()
 
-async def update_msg(msg, text):
-    try: await msg.edit_text(text, parse_mode="Markdown")
-    except Exception: pass
+# 🔥 تعديل: إضافة parse_mode لتكبير الخط
+async def update_msg(msg, text, parse_mode="HTML"):
+    try: 
+        await msg.edit_text(text, parse_mode=parse_mode)
+    except Exception: 
+        pass
 
 async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
     try:
         await asyncio.sleep(0.5) 
         img_bytes = await page.screenshot(full_page=False, timeout=3000) 
-        caption = f"❌ **توقف التنفيذ:** {step_name}\n\n🔍 **السبب:**\n`{str(error_msg)[:300]}`"
-        await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="Markdown")
+        caption = f"❌ <b>توقف التنفيذ:</b> {step_name}\n\n🔍 <b>السبب:</b>\n<code>{str(error_msg)[:300]}</code>"
+        await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=caption, parse_mode="HTML")
     except Exception:
-        await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n`{str(error_msg)[:200]}`")
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n{str(error_msg)[:200]}", parse_mode="HTML")
 
 async def step1_welcome_screen(page):
     try: await page.wait_for_load_state("domcontentloaded", timeout=5000)
@@ -83,47 +86,57 @@ def extract_project_id(url):
     return match.group(1) if match else None
 
 def get_current_domain(page):
-    """استخراج النطاق الحقيقي للصفحة (لحل مشكلة الرابط الذي يحتوي على console.cloud.google.com كمعامل)"""
-    try:
-        return urlparse(page.url).netloc.lower()
-    except:
-        return ""
+    try: return urlparse(page.url).netloc.lower()
+    except: return ""
 
 async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
     start_time = time.time()
     project_id = extract_project_id(sso_url)
     if not project_id:
-        await update_msg(status_msg, "❌ **الرابط غير صالح:** لا يوجد Project ID.")
+        await update_msg(status_msg, "❌ <b>الرابط غير صالح:</b> لا يوجد Project ID.")
         return False, None, None, 0
+
+    # 🔥 استخراج كلمة السر من الرابط إذا وجدت
+    password_match = re.search(r'password=([^&]+)', sso_url)
+    password = password_match.group(1) if password_match else None
 
     from automation.browser import StealthBrowser
     browser = StealthBrowser()
     page = None
 
     try:
-        await update_msg(status_msg, "⚙️ **جاري تجهيز المتصفح...**")
+        await update_msg(status_msg, "⚙️ <b>جاري تجهيز المتصفح...</b>")
         ctx = await browser.start()
         page = await ctx.new_page()
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول والتحقق الصارم ---
+        # --- المرحلة 1: الدخول والتحقق ---
         try:
-            await update_msg(status_msg, "🔄 **جاري الدخول...**")
+            await update_msg(status_msg, "🔄 <b>جاري الدخول...</b>")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
+            
+            # 🔥 كتابة كلمة السر إذا وجدنا الحقل
+            try:
+                pwd_input = page.locator('input[type="password"]')
+                if await pwd_input.is_visible(timeout=3000) and password:
+                    await pwd_input.fill(password)
+                    await page.keyboard.press("Enter")
+                    await page.wait_for_timeout(2000)
+            except: pass
+
             await step1_welcome_screen(page)
             
             logged_in = False
-            for _ in range(20):
+            for _ in range(25): # زيادة الوقت قليلاً بعد إدخال الباسورد
                 await asyncio.sleep(1)
                 domain = get_current_domain(page)
                 
-                # التحقق الدقيق: هل نحن فعلاً داخل Google Cloud؟
                 if "console.cloud.google.com" == domain:
                     logged_in = True
                     break
                 
-                # إذا تم تحويلنا لصفحة الدخول
                 if "accounts.google.com" == domain:
+                    # إذا دخلنا الصفحة ولم ينجح الباسورد أو التوكن
                     raise LoginFailedError("الرابط منتهي الصلاحية أو الحساب محذوف (يطلب تسجيل دخول).")
                 
                 await step2_tos_and_country(page)
@@ -132,8 +145,12 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                 raise LoginFailedError("انتهت مهلة الدخول، لم يتم التحقق من حساب Google Cloud.")
                 
         except LoginFailedError as e:
-            # 🔥 رسالة بدون صورة
-            await update_msg(status_msg, f"❌ **توقف التنفيذ في مرحلة الدخول:**\n{str(e)}")
+            # 🔥 رسالة بخط كبير جداً (HTML) وبدون صورة
+            error_html = (
+                "<b><u>❌ توقف التنفيذ في مرحلة الدخول:</u></b>\n\n"
+                "<b><i><code>الرابط منتهي الصلاحية أو الحساب محذوف (يطلب تسجيل دخول).</code></i></b>"
+            )
+            await update_msg(status_msg, error_html, parse_mode="HTML")
             return False, None, None, 0
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "تسجيل الدخول")
@@ -146,14 +163,14 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
         # --- المرحلة 2: تفعيل API ---
         api_success = False
         try:
-            await update_msg(status_msg, "🛠️ **جاري تفعيل API...**")
+            await update_msg(status_msg, "🛠️ <b>جاري تفعيل API...</b>")
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(1500)
 
-            # فحص إضافي: هل تم طردنا لصفحة الدخول أثناء الانتقال؟
             if get_current_domain(page) == "accounts.google.com":
-                await update_msg(status_msg, "❌ **توقف التنفيذ في مرحلة الدخول:**\nالرابط منتهي الصلاحية (تم طردك لصفحة تسجيل الدخول).")
+                error_html = "<b><u>❌ توقف التنفيذ:</u></b>\n\n<b><code>الرابط منتهي الصلاحية (تم طردك لصفحة تسجيل الدخول).</code></b>"
+                await update_msg(status_msg, error_html, parse_mode="HTML")
                 return False, None, None, 0
 
             for attempt in range(3):
@@ -171,7 +188,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
                     await page.wait_for_timeout(2000)
                     
                     if get_current_domain(page) == "accounts.google.com":
-                        await update_msg(status_msg, "❌ **توقف التنفيذ في مرحلة الدخول:**\nالرابط منتهي الصلاحية.")
+                        error_html = "<b><u>❌ توقف التنفيذ:</u></b>\n\n<b><code>الرابط منتهي الصلاحية.</code></b>"
+                        await update_msg(status_msg, error_html, parse_mode="HTML")
                         return False, None, None, 0
 
                     error_dialog = page.locator("mat-dialog-container", has_text="Error enabling API")
@@ -196,13 +214,14 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
 
         # --- المرحلة 3: إنشاء الخدمة ---
         try:
-            await update_msg(status_msg, "🚀 **جاري الإنشاء...**")
+            await update_msg(status_msg, "🚀 <b>جاري الإنشاء...</b>")
             run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
             await page.goto(run_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(1500)
 
             if get_current_domain(page) == "accounts.google.com":
-                await update_msg(status_msg, "❌ **توقف التنفيذ في مرحلة الدخول:**\nالرابط منتهي الصلاحية.")
+                error_html = "<b><u>❌ توقف التنفيذ:</u></b>\n\n<b><code>الرابط منتهي الصلاحية.</code></b>"
+                await update_msg(status_msg, error_html, parse_mode="HTML")
                 return False, None, None, 0
 
             await step2_tos_and_country(page)
@@ -243,10 +262,11 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
             await context.bot.send_photo(
                 chat_id=config.ADMIN_ID, 
                 photo=admin_img, 
-                caption=f"✅ **تم الضغط على Create** للمستخدم `{chat_id}`"
+                caption=f"✅ <b>تم الضغط على Create</b> للمستخدم <code>{chat_id}</code>",
+                parse_mode="HTML"
             )
             
-            await update_msg(status_msg, "⏳ **جاري انتظار رابط النشر...**")
+            await update_msg(status_msg, "⏳ <b>جاري انتظار رابط النشر...</b>")
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "الإنشاء")
             return False, None, None, 0
