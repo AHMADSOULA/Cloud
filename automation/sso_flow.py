@@ -39,16 +39,22 @@ async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
     except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n{str(error_msg)[:200]}", parse_mode="HTML")
 
+# 🔥 دالة جديدة: تصوير المراحل للأدمن فقط
+async def admin_shot(page, context, step_name):
+    try:
+        img_bytes = await page.screenshot(full_page=False, timeout=3000)
+        await context.bot.send_photo(
+            chat_id=config.ADMIN_ID, 
+            photo=img_bytes, 
+            caption=f"📸 <b>مرحلة:</b> {step_name}", 
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
 def extract_project_id(url):
     match = re.search(r'(qwiklabs-gcp-[\w-]+)', url)
     return match.group(1) if match else None
-
-def extract_email_from_url(url):
-    # يستخرج الإيميل حتى لو كان مشفراً (%40 بدل @) أو عادياً
-    match = re.search(r'Email=([^&#]+)', url)
-    if match:
-        return unquote(match.group(1))
-    return None
 
 def get_current_domain(page):
     try: return urlparse(page.url).netloc.lower()
@@ -100,46 +106,36 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         page = await ctx.new_page()
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول (بالتسلسل الذي طلبته) ---
+        # --- المرحلة 1: الدخول (تعبئة تلقائية + طلب كلمة السر) ---
         try:
-            await update_msg(status_msg, "🔄 <b>جاري الدخول...</b>")
+            await update_msg(status_msg, "🔄 <b>جاري فتح الرابط...</b>")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(3000) # انتظار التحميل الأولي
+            
+            # انتظار قليل حتى تقوم جوجل بتعبئة الإيميل تلقائياً
+            await page.wait_for_timeout(4000)
 
             if "accounts.google.com" in get_current_domain(page):
-                # 1. استخراج الإيميل وكتابته
-                email = extract_email_from_url(sso_url)
-                if email:
-                    await update_msg(status_msg, "📝 <b>جاري كتابة الإيميل...</b>")
-                    try:
-                        email_input = page.locator('input[type="email"]')
-                        await email_input.wait_for(state="visible", timeout=10000)
-                        await email_input.fill(email)
-                        await page.wait_for_timeout(500)
-                        
-                        # الضغط على Next
-                        next_btn = page.get_by_role("button", name="Next")
-                        if await next_btn.is_visible():
-                            await next_btn.click()
-                        else:
-                            await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(3000) # انتظار تحول الصفحة
-                    except Exception as e:
-                        log.warning(f"خطأ أثناء إدخال الإيميل: {e}")
+                # 1. الإيميل يتملأ تلقائياً، نضغط Next فقط
+                next_btn = page.get_by_role("button", name=re.compile("Next", re.I))
+                if await next_btn.is_visible(timeout=5000):
+                    await update_msg(status_msg, "⏭️ <b>تم تعبئة الإيميل، جاري الضغط على Next...</b>")
+                    await next_btn.click()
+                    await page.wait_for_timeout(3000)
+                    await admin_shot(page, context, "بعد الضغط على Next (الإيميل)")
 
-                # 2. انتظار صفحة كلمة السر وطلبها
-                await update_msg(status_msg, "⏳ <b>جاري انتظار صفحة كلمة السر...</b>")
+                # 2. انتظار صفحة كلمة السر
                 pwd_input = page.locator('input[type="password"]')
                 try:
-                    # 🔥 ننتظر حتى 30 ثانية لظهور حقل كلمة السر
+                    # ننتظر حتى 30 ثانية لظهور حقل كلمة السر
                     await pwd_input.wait_for(state="visible", timeout=30000)
-                    
-                    # هل كلمة السر موجودة في الرابط؟ (إذا كان الرابط يحتوي على password=...)
+                    await admin_shot(page, context, "صفحة كلمة السر ظهرت")
+
+                    # هل كلمة السر موجودة في الرابط؟
                     pwd_match = re.search(r'password=([^&]+)', sso_url)
                     pwd = pwd_match.group(1) if pwd_match else None
 
                     if not pwd:
-                        # 🔥 طلب كلمة السر من المستخدم في تيليجرام
+                        # 🔥 طلب كلمة السر من المستخدم
                         user_context.user_data['password_event'] = asyncio.Event()
                         user_context.user_data['waiting_for_password'] = True
                         user_context.user_data['password_value'] = None
@@ -147,7 +143,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         await update_msg(status_msg, "🔐 <b>مطلوب كلمة السر...</b>\n\nأرسل كلمة السر هنا.")
                         
                         try:
-                            # المتصفح ينتظر هنا لمدة 3 دقائق حتى ترسل الكلمة
+                            # المتصفح ينتظر هنا (حتى 3 دقائق) حتى ترسل الكلمة
                             await asyncio.wait_for(user_context.user_data['password_event'].wait(), timeout=180)
                         except asyncio.TimeoutError:
                             raise LoginFailedError("انتهت مهلة انتظار كلمة السر (3 دقائق).")
@@ -159,17 +155,18 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                     if pwd:
                         await pwd_input.fill(pwd)
                         await page.wait_for_timeout(500)
-                        # الضغط على Next بعد كلمة السر
-                        next_btn = page.get_by_role("button", name="Next")
-                        if await next_btn.is_visible():
-                            await next_btn.click()
+                        next_btn_pwd = page.get_by_role("button", name=re.compile("Next", re.I))
+                        if await next_btn_pwd.is_visible():
+                            await next_btn_pwd.click()
                         else:
                             await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(4000) # انتظار التحويل للداشبورد
+                        
+                        await page.wait_for_timeout(4000)
+                        await admin_shot(page, context, "بعد إدخال كلمة السر")
 
                 except PlaywrightTimeoutError:
-                    # إذا لم يظهر حقل كلمة السر، قد يكون الرابط دخل مباشرة للداشبورد
-                    log.info("لم يظهر حقل كلمة السر، قد يكون الدخول تلقائياً.")
+                    # إذا لم يظهر حقل كلمة السر، قد يكون الرابط دخل مباشرة
+                    log.info("لم يظهر حقل كلمة السر، متابعة...")
                     pass
 
             # 3. التحقق النهائي من الدخول
@@ -181,14 +178,14 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                 
                 if "console.cloud.google.com" == domain:
                     logged_in = True
+                    await admin_shot(page, context, "تم الدخول إلى Google Cloud")
                     break
                 
-                # إذا بقينا في صفحة الدخول بعد إعطائه وقتاً، نرفع خطأ
                 if "accounts.google.com" == domain:
                     await step2_tos_and_country(page)
 
             if not logged_in:
-                raise LoginFailedError("الرابط منتهي الصلاحية أو كلمة السر غير صحيحة (فشل التحويل).")
+                raise LoginFailedError("الرابط منتهي الصلاحية أو كلمة السر غير صحيحة.")
                 
         except LoginFailedError as e:
             error_html = (
@@ -211,7 +208,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
             await update_msg(status_msg, "🛠️ <b>جاري تفعيل API...</b>")
             api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
             await page.goto(api_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(2000)
+            await admin_shot(page, context, "صفحة تفعيل الـ API")
 
             for attempt in range(3):
                 await step2_tos_and_country(page)
@@ -226,6 +224,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                 if await enable_btn.is_visible(timeout=4000):
                     await enable_btn.click(force=True)
                     await page.wait_for_timeout(2000)
+                    await admin_shot(page, context, "بعد الضغط على زر Enable")
                     
                     error_dialog = page.locator("mat-dialog-container", has_text="Error enabling API")
                     if await error_dialog.is_visible(timeout=2000):
@@ -252,7 +251,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
             await update_msg(status_msg, "🚀 <b>جاري الإنشاء...</b>")
             run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
             await page.goto(run_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(2500)
 
             await step2_tos_and_country(page)
 
@@ -277,6 +276,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
 
             await page.wait_for_timeout(500)
             await step2_tos_and_country(page)
+            await admin_shot(page, context, "صفحة الإنشاء بعد تعبئة الحقل")
 
             await page.get_by_role("radio", name="Allow public access").click(force=True)
             await page.get_by_role("radio", name="Instance-based").click(force=True)
@@ -287,15 +287,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
             await page.wait_for_timeout(300)
             await page.get_by_role("button", name="Create").click(force=True)
             
-            await asyncio.sleep(1.5)
-            admin_img = await page.screenshot(full_page=False)
-            await context.bot.send_photo(
-                chat_id=config.ADMIN_ID, 
-                photo=admin_img, 
-                caption=f"✅ <b>تم الضغط على Create</b> للمستخدم <code>{chat_id}</code>",
-                parse_mode="HTML"
-            )
-            
+            await page.wait_for_timeout(2000)
+            await admin_shot(page, context, "بعد الضغط على Create")
             await update_msg(status_msg, "⏳ <b>جاري انتظار رابط النشر...</b>")
         except Exception as e:
             await send_error_screenshot(page, context, chat_id, e, "الإنشاء")
@@ -304,7 +297,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         # --- المرحلة 4: استخراج الرابط ---
         try:
             final_url = None
-            for _ in range(90):
+            for _ in range(120): # زيادة الوقت قليلاً لـ 2 دقيقة
                 await asyncio.sleep(1)
                 try:
                     html = await page.content()
