@@ -15,27 +15,26 @@ VLESS_TEMPLATE = (
 )
 
 async def send_step_shot(page, context, chat_id, text):
-    """دالة تأخذ صورة وترسلها مع الرسالة (سرعة فائقة)"""
+    """دالة تأخذ صورة وترسلها مع الرسالة"""
     try:
+        # إضافة وقت انتظار بسيط قبل التصوير لضمان تحميل الصفحة
+        await page.wait_for_timeout(1000) 
         img_bytes = await page.screenshot(full_page=False, timeout=5000)
         await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=text, parse_mode="Markdown")
     except Exception:
-        # إذا فشلت الصورة، نرسل النص فقط
         await context.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
 
 async def fast_handle_tos(page):
-    """تجاوز شروط الخدمة فوراً باستخدام الجافاسكريبت (بدون انتظار)"""
+    """تجاوز شروط الخدمة فوراً باستخدام الجافاسكريبت"""
     try:
         await page.evaluate("""
             () => {
-                // 1. تحديد جميع مربعات الاختيار
                 const checkboxes = document.querySelectorAll('mat-checkbox, input[type="checkbox"]');
                 checkboxes.forEach(cb => {
                     if (cb.getAttribute('aria-checked') !== 'true') {
                         cb.click();
                     }
                 });
-                // 2. البحث عن زر الموافقة والضغط عليه
                 const btns = Array.from(document.querySelectorAll('button'));
                 const agree = btns.find(b => 
                     b.innerText.includes('Agree and continue') || 
@@ -46,7 +45,7 @@ async def fast_handle_tos(page):
                 }
             }
         """)
-        await page.wait_for_timeout(1000) # انتظار بسيط لاختفاء النافذة
+        await page.wait_for_timeout(1000)
     except Exception:
         pass
 
@@ -77,31 +76,46 @@ async def run_sso_flow(update, context, sso_url, image):
         
         # 1) فتح الرابط
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
-        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 1:** تم فتح الرابط، جاري تسجيل الدخول...")
+        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 1:** تم فتح الرابط، جاري الانتظار والتحقق...")
         
-        # التعامل مع الصفحات الأولية (Enter / I understand)
-        await page.keyboard.press("Enter")
-        await fast_handle_tos(page) # ستلتقط زر I understand إن وجد
-        
-        # الانتظار الذكي للدخول (حتى 30 ثانية كحد أقصى)
-        try:
-            await page.wait_for_url(re.compile(r".*(/home/dashboard|/dashboard).*"), timeout=30000)
-        except Exception:
-            body_text = await page.locator("body").inner_text()
-            if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
-                await send_step_shot(page, context, chat_id, "❌ **خطأ:** الحساب محذوف أو تم إغلاقه.")
-                return
-            await send_step_shot(page, context, chat_id, "❌ **خطأ:** التوكن غير صالح أو انتهت مهلة الدخول.")
-            return
+        # 🛑 نظام الانتظار الذكي (فحص الرابط والصفحة)
+        logged_in = False
+        for i in range(20): # ننتظر حتى 20 ثانية
+            await asyncio.sleep(1)
+            current_url = page.url.lower()
+
+            # إذا وصلنا للداشبورد الفعلي
+            if "console.cloud.google.com" in current_url:
+                logged_in = True
+                break
             
+            # إذا تحولنا لصفحة تسجيل دخول جوجل
+            if "accounts.google.com" in current_url:
+                await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الرابط غير صالح أو التوكن منتهي (يطلب تسجيل دخول).")
+                return
+
+            # فحص نص الصفحة للتأكد من عدم حذف الحساب
+            try:
+                body_text = await page.locator("body").inner_text()
+                if "Account deleted" in body_text or "تم حذف الحساب" in body_text:
+                    await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** الحساب محذوف أو تم إغلاقه.")
+                    return
+            except: pass
+
+        if not logged_in:
+            await send_step_shot(page, context, chat_id, "❌ **توقف التنفيذ:** انتهت المهلة ولم يتم التحويل إلى Google Cloud.")
+            return
+
+        # نجح الدخول
+        await send_step_shot(page, context, chat_id, "✅ **الخطوة 2:** تم الدخول للوحة التحكم بنجاح.")
+        
         current_qs = parse_qs(urlparse(page.url).query)
         authuser = current_qs.get('authuser', ['1'])[0]
-        await send_step_shot(page, context, chat_id, "✅ **الخطوة 2:** تم الدخول للوحة التحكم بنجاح.")
         
         # 2) تفعيل API
         api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
         await page.goto(api_url, wait_until="domcontentloaded")
-        await fast_handle_tos(page) # تجاوز الشروط إن ظهرت هنا
+        await fast_handle_tos(page)
         
         enable_btn = page.get_by_role("button", name="Enable")
         manage_btn = page.get_by_role("button", name="Manage")
@@ -110,33 +124,32 @@ async def run_sso_flow(update, context, sso_url, image):
             await expect(enable_btn.or_(manage_btn)).to_be_visible(timeout=10000)
             if await enable_btn.is_visible():
                 await enable_btn.click(force=True)
-                await send_step_shot(page, context, chat_id, "⏳ **الخطوة 3:** تم إرسال طلب تفعيل API، جاري الانتظار...")
+                await send_step_shot(page, context, chat_id, "⏳ **الخطوة 3:** جاري تفعيل API...")
                 await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=40000)
-            await send_step_shot(page, context, chat_id, "✅ **الخطوة 4:** تم تفعيل API بنجاح.")
+            await send_step_shot(page, context, chat_id, "✅ **الخطوة 4:** تم تفعيل API.")
         except Exception:
-            await send_step_shot(page, context, chat_id, "⚠️ **الخطوة 4:** API مفعل مسبقاً، جاري المتابعة...")
+            await send_step_shot(page, context, chat_id, "⚠️ **الخطوة 4:** API مفعل مسبقاً، متابعة...")
             
         # 3) إنشاء الخدمة
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(2000) # انتظار بسيط لتحميل الصفحة
-        await fast_handle_tos(page) # تجاوز الشروط إن ظهرت
+        await page.wait_for_timeout(3000) # انتظار تحميل الصفحة
+        await fast_handle_tos(page)
         
-        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 5:** جاري تعبئة رابط الصورة...")
+        await send_step_shot(page, context, chat_id, "🚀 **الخطوة 5:** جاري تعبئة البيانات...")
         try:
             label = page.get_by_text("Container Image URL").first
             await label.click(force=True)
-            await page.wait_for_timeout(300)
-            await page.keyboard.type(image, delay=20) # كتابة سريعة
+            await page.wait_for_timeout(500)
+            await page.keyboard.type(image, delay=20)
         except Exception as e:
             await send_step_shot(page, context, chat_id, f"❌ **خطأ في التعبئة:** {str(e)[:100]}")
             return
         
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(1500)
         
         try:
-            await fast_handle_tos(page) # تجاوز الشروط قبل الإنشاء
-            
+            await fast_handle_tos(page)
             await page.get_by_role("radio", name="Allow public access").click(force=True)
             await page.get_by_role("radio", name="Instance-based").click(force=True)
             try: await page.get_by_role("button", name="Hide").click(force=True, timeout=2000)
@@ -146,7 +159,7 @@ async def run_sso_flow(update, context, sso_url, image):
             await page.wait_for_timeout(500)
             await page.get_by_role("button", name="Create").click(force=True)
             
-            await send_step_shot(page, context, chat_id, "✅ **الخطوة 6:** تم إرسال طلب الإنشاء، جاري انتظار النشر...")
+            await send_step_shot(page, context, chat_id, "✅ **الخطوة 6:** تم الإرسال، جاري انتظار النشر...")
         except Exception as e:
             await send_step_shot(page, context, chat_id, f"❌ **خطأ في الإنشاء:** {str(e)[:100]}")
             return
@@ -157,7 +170,7 @@ async def run_sso_flow(update, context, sso_url, image):
         final_url = await link_locator.get_attribute("href")
         domain = extract_domain_from_service_url(final_url)
         
-        # 5) الرسالة النهائية (صورة + روابط)
+        # 5) الرسالة النهائية
         vless_result = VLESS_TEMPLATE.format(domain=domain)
         success_msg = (
             f"🎉 **تم النشر بنجاح!**\n\n"
