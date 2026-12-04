@@ -39,7 +39,6 @@ async def send_error_screenshot(page, context, chat_id, error_msg, step_name):
     except Exception:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ خطأ في {step_name}:\n{str(error_msg)[:200]}", parse_mode="HTML")
 
-# 🔥 دالة جديدة: تصوير المراحل للأدمن فقط
 async def admin_shot(page, context, step_name):
     try:
         img_bytes = await page.screenshot(full_page=False, timeout=3000)
@@ -59,6 +58,21 @@ def extract_project_id(url):
 def get_current_domain(page):
     try: return urlparse(page.url).netloc.lower()
     except: return ""
+
+async def check_google_error(page):
+    """فحص سريع للبحث عن رسائل الحساب المحذوف أو المعطل من جوجل"""
+    try:
+        body_text = await page.locator("body").inner_text()
+        # إذا وجدنا أي من هذه الرسائل، نعتبرها مشكلة في الحساب
+        if "Couldn't find your Google Account" in body_text or \
+           "Your account has been disabled" in body_text or \
+           "Account deleted" in body_text or \
+           "تم حذف الحساب" in body_text or \
+           "الحساب محذوف" in body_text:
+            return True
+    except:
+        pass
+    return False
 
 async def step2_tos_and_country(page):
     dialog = page.locator("mat-dialog-container")
@@ -106,13 +120,11 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         page = await ctx.new_page()
         await page.route("**/*", block_heavy_resources)
 
-        # --- المرحلة 1: الدخول (تعبئة تلقائية + طلب كلمة السر) ---
+        # --- المرحلة 1: الدخول ---
         try:
             await update_msg(status_msg, "🔄 <b>جاري فتح الرابط...</b>")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
-            
-            # انتظار قليل حتى تقوم جوجل بتعبئة الإيميل تلقائياً
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(3000)
 
             if "accounts.google.com" in get_current_domain(page):
                 # 1. الإيميل يتملأ تلقائياً، نضغط Next فقط
@@ -120,16 +132,28 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                 if await next_btn.is_visible(timeout=5000):
                     await update_msg(status_msg, "⏭️ <b>تم تعبئة الإيميل، جاري الضغط على Next...</b>")
                     await next_btn.click()
-                    await page.wait_for_timeout(3000)
+                    await page.wait_for_timeout(3000) # انتظار رد جوجل
                     await admin_shot(page, context, "بعد الضغط على Next (الإيميل)")
 
-                # 2. انتظار صفحة كلمة السر
-                pwd_input = page.locator('input[type="password"]')
-                try:
-                    # ننتظر حتى 30 ثانية لظهور حقل كلمة السر
-                    await pwd_input.wait_for(state="visible", timeout=30000)
-                    await admin_shot(page, context, "صفحة كلمة السر ظهرت")
+                    # 🔥 الفحص الجديد: هل ظهرت رسالة خطأ (حساب محذوف/غير موجود)؟
+                    if await check_google_error(page):
+                        raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
 
+                # 2. انتظار صفحة كلمة السر أو رسالة الخطأ
+                pwd_input = page.locator('input[type="password"]')
+                password_shown = False
+                
+                # ننتظر 15 ثانية، نفحص فيها إذا ظهرت كلمة السر أو ظهر خطأ
+                for _ in range(15):
+                    await asyncio.sleep(1)
+                    if await check_google_error(page):
+                        raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+                    if await pwd_input.is_visible():
+                        password_shown = True
+                        break
+                
+                if password_shown:
+                    await admin_shot(page, context, "صفحة كلمة السر ظهرت")
                     # هل كلمة السر موجودة في الرابط؟
                     pwd_match = re.search(r'password=([^&]+)', sso_url)
                     pwd = pwd_match.group(1) if pwd_match else None
@@ -143,7 +167,6 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         await update_msg(status_msg, "🔐 <b>مطلوب كلمة السر...</b>\n\nأرسل كلمة السر هنا.")
                         
                         try:
-                            # المتصفح ينتظر هنا (حتى 3 دقائق) حتى ترسل الكلمة
                             await asyncio.wait_for(user_context.user_data['password_event'].wait(), timeout=180)
                         except asyncio.TimeoutError:
                             raise LoginFailedError("انتهت مهلة انتظار كلمة السر (3 دقائق).")
@@ -163,19 +186,22 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                         
                         await page.wait_for_timeout(4000)
                         await admin_shot(page, context, "بعد إدخال كلمة السر")
-
-                except PlaywrightTimeoutError:
-                    # إذا لم يظهر حقل كلمة السر، قد يكون الرابط دخل مباشرة
-                    log.info("لم يظهر حقل كلمة السر، متابعة...")
-                    pass
+                        
+                        # فحص إضافي بعد كلمة السر
+                        if await check_google_error(page):
+                            raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
 
             # 3. التحقق النهائي من الدخول
             await update_msg(status_msg, "⏳ <b>جاري التحقق من لوحة التحكم...</b>")
             logged_in = False
             for _ in range(20):
                 await asyncio.sleep(1)
-                domain = get_current_domain(page)
                 
+                # فحص الخطأ أثناء الانتظار
+                if await check_google_error(page):
+                    raise LoginFailedError("حساب متوقف / أو محذوف / أو انتهت صلاحية الحساب.")
+
+                domain = get_current_domain(page)
                 if "console.cloud.google.com" == domain:
                     logged_in = True
                     await admin_shot(page, context, "تم الدخول إلى Google Cloud")
@@ -297,7 +323,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         # --- المرحلة 4: استخراج الرابط ---
         try:
             final_url = None
-            for _ in range(120): # زيادة الوقت قليلاً لـ 2 دقيقة
+            for _ in range(120):
                 await asyncio.sleep(1)
                 try:
                     html = await page.content()
