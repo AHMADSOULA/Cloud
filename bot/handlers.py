@@ -105,79 +105,47 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text("📢 أرسل الرسالة:")
 
 # ═══════════════════════════════════════════
-# معالجة الروابط وكلمة السر
-# ═══════════════════════════════════════════
-
-async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    text = update.message.text or ""
-    urls = extract_urls(text)
-    if not urls: return
-        
-    sso_url = urls[0]
-    
-    # 🔥 التعديل: نرسل الرابط للتنفيذ مباشرة، والمتصفح هو من سيطلب كلمة السر إذا احتاجها
-    await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ...")
-    await process_cloud_run(update, context, sso_url)
-
-async def handle_password_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """يستقبل كلمة السر من المستخدم ويوقظ المتصفح ليكمل"""
-    if not context.user_data.get('waiting_for_password'):
-        return False
-        
-    pwd = update.message.text.strip()
-    context.user_data['password_value'] = pwd
-    context.user_data['waiting_for_password'] = False
-    
-    if 'password_event' in context.user_data:
-        context.user_data['password_event'].set() # إيقاظ المتصفح ليكمل
-        
-    await update.message.reply_text("✅ تم استلام كلمة السر. جاري إكمال العملية...")
-    return True
-
-async def process_cloud_run(update: Update, context: ContextTypes.DEFAULT_TYPE, sso_url: str):
-    user = update.effective_user
-    udata = await db.get_user(user.id)
-    image = udata['custom_image'] or config.DEFAULT_IMAGE
-    is_first = (udata['first_deploy'] == 0)
-    cost = 0 if is_first else 3
-
-    if not is_first:
-        await db.deduct_points(user.id, cost)
-        await update.message.reply_text(f"💸 تم خصم {cost} نقاط. سيتم استردادها إذا فشلت العملية.", parse_mode="Markdown")
-    else:
-        await update.message.reply_text("🎁 هذه أول مرة لك، النشر **مجاني**!")
-
-    status_msg = await update.message.reply_text("⏳ **جاري تجهيز المتصفح...**", parse_mode="Markdown")
-    
-    asyncio.create_task(run_deploy_task(context.application, user.id, sso_url, image, status_msg, cost, is_first, context))
-
-# ═══════════════════════════════════════════
-# معالجة النصوص (للإدارة والحاويات وكلمة السر)
+# معالجة النصوص (الروابط وكلمة السر)
 # ═══════════════════════════════════════════
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     user = update.effective_user
-    
-    # 🔥 أولاً: التحقق مما إذا كانت الرسالة هي كلمة سر
-    if context.user_data.get('waiting_for_password'):
-        if await handle_password_input(update, context):
-            return
-
     mode = context.user_data.get('await')
 
+    # 🔥 1. التحقق أولاً: هل البوت ينتظر كلمة سر من المستخدم؟
+    if context.user_data.get('waiting_for_password'):
+        context.user_data['password_value'] = text.strip()
+        context.user_data['waiting_for_password'] = False
+        
+        # إيقاظ المتصفح ليكمل العملية
+        if 'password_event' in context.user_data:
+            context.user_data['password_event'].set()
+            
+        await update.message.reply_text("✅ تم استلام كلمة السر. جاري إكمال العملية...")
+        return
+
+    # 2. التحقق من الحاويات
     if mode == "set_image":
         context.user_data.pop('await')
         await db.set_custom_image(user.id, text.strip())
         await update.message.reply_text("✅ تم تحديث حاويتك بنجاح.")
         return
 
+    # 3. التحقق من الروابط
     if mode == "sso_url":
         context.user_data.pop('await')
-        await handle_url(update, context)
+        urls = extract_urls(text)
+        if not urls:
+            await update.message.reply_text("❌ الرابط غير صالح.")
+            return
+            
+        sso_url = urls[0]
+        await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ...")
+        await process_cloud_run(update, context, sso_url)
         return
 
+    # 4. أوامر الإدارة
     if mode == "admin_channel" and is_admin(user.id):
         context.user_data.pop('await')
         if await db.add_channel(text.strip(), 3):
@@ -200,11 +168,29 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("ℹ️ استخدم الأزرار للتفاعل.")
 
+async def process_cloud_run(update: Update, context: ContextTypes.DEFAULT_TYPE, sso_url: str):
+    user = update.effective_user
+    udata = await db.get_user(user.id)
+    image = udata['custom_image'] or config.DEFAULT_IMAGE
+    is_first = (udata['first_deploy'] == 0)
+    cost = 0 if is_first else 3
+
+    if not is_first:
+        await db.deduct_points(user.id, cost)
+        await update.message.reply_text(f"💸 تم خصم {cost} نقاط. سيتم استردادها إذا فشلت العملية.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text("🎁 هذه أول مرة لك، النشر **مجاني**!")
+
+    status_msg = await update.message.reply_text("⏳ **جاري تجهيز المتصفح...**", parse_mode="Markdown")
+    
+    # تشغيل العملية في الخلفية مع تمرير context للوصول إلى user_data
+    asyncio.create_task(run_deploy_task(context.application, context, user.id, sso_url, image, status_msg, cost, is_first))
+
 # ═══════════════════════════════════════════
 # دالة التنفيذ في الخلفية
 # ═══════════════════════════════════════════
 
-async def run_deploy_task(application, chat_id, sso_url, image, status_msg, cost, is_first, context):
+async def run_deploy_task(application, context, chat_id, sso_url, image, status_msg, cost, is_first):
     async with deploy_semaphore:
         success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg, context)
 
