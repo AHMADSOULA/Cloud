@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import time
 from urllib.parse import urlparse, parse_qs
 from utils.logger import get_logger
 from playwright.async_api import expect
@@ -14,11 +15,10 @@ VLESS_TEMPLATE = (
     "&host={domain}&type=ws&sni={domain}#%40AHMAD3214"
 )
 
-async def send_step_shot(page, context, chat_id, text):
+async def update_msg(msg, text):
+    """تحديث رسالة التقدم بدلاً من إرسال رسائل جديدة (أسرع وأنظف)"""
     try:
-        await page.wait_for_timeout(500) 
-        img_bytes = await page.screenshot(full_page=False, timeout=5000)
-        await context.bot.send_photo(chat_id=chat_id, photo=img_bytes, caption=text, parse_mode="Markdown")
+        await msg.edit_text(text, parse_mode="Markdown")
     except Exception:
         pass
 
@@ -58,21 +58,23 @@ def extract_project_id(url):
     match = re.search(r'(qwiklabs-gcp-[\w-]+)', url)
     return match.group(1) if match else None
 
-async def run_sso_flow(update, context, sso_url, image, chat_id):
+async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg):
+    start_time = time.time() # بدء حساب الوقت
     project_id = extract_project_id(sso_url)
     if not project_id:
-        await context.bot.send_message(chat_id=chat_id, text="❌ Project ID غير موجود.")
-        return False, None, None
+        await update_msg(status_msg, "❌ **الرابط غير صالح:** لا يوجد Project ID.")
+        return False, None, None, 0
 
     from automation.browser import StealthBrowser
     browser = StealthBrowser()
     page = None
-    final_url, domain = None, None
 
     try:
+        await update_msg(status_msg, "⚙️ **جاري تجهيز المتصفح...**")
         ctx = await browser.start()
         page = await ctx.new_page()
         
+        await update_msg(status_msg, "🔄 **جاري فتح الرابط وتسجيل الدخول...**")
         await page.goto(sso_url, wait_until="domcontentloaded", timeout=60000)
         await step1_welcome_screen(page)
         
@@ -84,19 +86,19 @@ async def run_sso_flow(update, context, sso_url, image, chat_id):
                 break
             body = await page.locator("body").inner_text()
             if "Email or phone" in body or "Account deleted" in body:
-                await send_step_shot(page, context, chat_id, "❌ **توقف:** الحساب محذوف أو الرابط غير صالح.")
-                return False, None, None
+                await update_msg(status_msg, "❌ **توقف:** الحساب محذوف أو الرابط غير صالح.")
+                return False, None, None, 0
             await step2_tos_and_country(page)
 
         if not logged_in:
-            await send_step_shot(page, context, chat_id, "❌ **توقف:** انتهت المهلة.")
-            return False, None, None
+            await update_msg(status_msg, "❌ **توقف:** انتهت مهلة الدخول.")
+            return False, None, None, 0
 
         await step2_tos_and_country(page)
         qs = parse_qs(urlparse(page.url).query)
         authuser = qs.get('authuser', ['1'])[0]
         
-        # تفعيل API
+        await update_msg(status_msg, "🛠️ **جاري تفعيل Cloud Run API...**")
         api_url = f"https://console.cloud.google.com/apis/library/run.googleapis.com?project={project_id}&authuser={authuser}"
         await page.goto(api_url, wait_until="domcontentloaded")
         await step2_tos_and_country(page)
@@ -110,7 +112,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id):
                 await expect(manage_btn.or_(page.get_by_text("Disable API"))).to_be_visible(timeout=30000)
         except: pass
             
-        # إنشاء الخدمة
+        await update_msg(status_msg, "🚀 **جاري إنشاء الخدمة وتعبئة البيانات...**")
         run_url = f"https://console.cloud.google.com/run/create?project={project_id}&authuser={authuser}"
         await page.goto(run_url, wait_until="domcontentloaded")
         await page.wait_for_timeout(2500)
@@ -122,8 +124,8 @@ async def run_sso_flow(update, context, sso_url, image, chat_id):
             await page.wait_for_timeout(300)
             await page.keyboard.type(image, delay=10)
         except Exception as e:
-            await send_step_shot(page, context, chat_id, f"❌ **خطأ في التعبئة:** {str(e)[:100]}")
-            return False, None, None
+            await update_msg(status_msg, f"❌ **خطأ في التعبئة:** {str(e)[:100]}")
+            return False, None, None, 0
         
         await page.wait_for_timeout(1000)
         await step2_tos_and_country(page)
@@ -136,19 +138,22 @@ async def run_sso_flow(update, context, sso_url, image, chat_id):
         await page.keyboard.press("End")
         await page.wait_for_timeout(500)
         await page.get_by_role("button", name="Create").click(force=True)
-        await send_step_shot(page, context, chat_id, "✅ **تم الإرسال، جاري انتظار النشر...**")
-
-        # 🔥 إصلاح مشكلة الرابط: الانتظار حتى 3 دقائق لظهور الرابط
+        
+        await update_msg(status_msg, "⏳ **تم الإرسال، جاري انتظار رابط النشر (قد يستغرق دقيقة)...**")
+        
         link_locator = page.locator('a[href*="run.app"]')
         await link_locator.wait_for(state="visible", timeout=180000) 
         final_url = await link_locator.get_attribute("href")
         domain = final_url.replace("https://", "").split("/")[0]
         
-        return True, final_url, domain
+        # حساب الوقت
+        duration_sec = int(time.time() - start_time)
+        duration_str = f"{duration_sec // 60} دقيقة و {duration_sec % 60} ثانية" if duration_sec >= 60 else f"{duration_sec} ثانية"
+        
+        return True, final_url, domain, duration_str
         
     except Exception as e:
-        if page:
-            await send_step_shot(page, context, chat_id, f"❌ **خطأ:** {str(e)[:100]}")
-        return False, None, None
+        await update_msg(status_msg, f"❌ **خطأ غير متوقع:** {str(e)[:100]}")
+        return False, None, None, 0
     finally:
         await browser.close()
