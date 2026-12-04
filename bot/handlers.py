@@ -10,7 +10,6 @@ from utils.helpers import extract_urls
 from config import config
 from automation.sso_flow import run_sso_flow, VLESS_TEMPLATE
 
-# 🔥 السماح لـ 3 مستخدمين فقط بالنشر في نفس الوقت لتوفير الرام
 deploy_semaphore = asyncio.Semaphore(3)
 
 def is_admin(user_id: int) -> bool:
@@ -117,41 +116,23 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     sso_url = urls[0]
     
-    # 🔥 إذا لم يكن في الرابط توكن أو باسوورد، نطلب كلمة السر
-    if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
-        context.user_data['pending_sso_url'] = sso_url
-        context.user_data['waiting_for_password'] = True
-        await update.message.reply_text("🔐 مطلوب كلمة السر...\n\nأرسل كلمة السر هنا.")
-        return
-        
+    # 🔥 التعديل: نرسل الرابط للتنفيذ مباشرة، والمتصفح هو من سيطلب كلمة السر إذا احتاجها
     await update.message.reply_text("✅ تم استلام الرابط. جاري التنفيذ...")
     await process_cloud_run(update, context, sso_url)
 
-async def handle_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_password_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يستقبل كلمة السر من المستخدم ويوقظ المتصفح ليكمل"""
     if not context.user_data.get('waiting_for_password'):
         return False
         
-    password = update.message.text.strip()
-    sso_url = context.user_data.get('pending_sso_url')
-    shot_path = context.user_data.get('password_screenshot')
-    
+    pwd = update.message.text.strip()
+    context.user_data['password_value'] = pwd
     context.user_data['waiting_for_password'] = False
-    context.user_data.pop('pending_sso_url', None)
-    context.user_data.pop('password_screenshot', None)
     
-    if shot_path and os.path.exists(shot_path):
-        try: os.remove(shot_path)
-        except: pass
+    if 'password_event' in context.user_data:
+        context.user_data['password_event'].set() # إيقاظ المتصفح ليكمل
         
-    # إضافة الباسوورد للرابط
-    if "password=" not in sso_url.lower():
-        if "?" in sso_url:
-            sso_url += f"&password={password}"
-        else:
-            sso_url += f"?password={password}"
-            
-    await update.message.reply_text("✅ تم استلام كلمة السر. جاري التنفيذ...")
-    await process_cloud_run(update, context, sso_url)
+    await update.message.reply_text("✅ تم استلام كلمة السر. جاري إكمال العملية...")
     return True
 
 async def process_cloud_run(update: Update, context: ContextTypes.DEFAULT_TYPE, sso_url: str):
@@ -169,16 +150,21 @@ async def process_cloud_run(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
     status_msg = await update.message.reply_text("⏳ **جاري تجهيز المتصفح...**", parse_mode="Markdown")
     
-    # تشغيل العملية بالتوازي المحدود
-    asyncio.create_task(run_deploy_task(context.application, user.id, sso_url, image, status_msg, cost, is_first))
+    asyncio.create_task(run_deploy_task(context.application, user.id, sso_url, image, status_msg, cost, is_first, context))
 
 # ═══════════════════════════════════════════
-# معالجة النصوص (للإدارة والحاويات)
+# معالجة النصوص (للإدارة والحاويات وكلمة السر)
 # ═══════════════════════════════════════════
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     user = update.effective_user
+    
+    # 🔥 أولاً: التحقق مما إذا كانت الرسالة هي كلمة سر
+    if context.user_data.get('waiting_for_password'):
+        if await handle_password_input(update, context):
+            return
+
     mode = context.user_data.get('await')
 
     if mode == "set_image":
@@ -189,7 +175,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if mode == "sso_url":
         context.user_data.pop('await')
-        await handle_url(update, context) # تمرير الرابط لدالة المعالجة
+        await handle_url(update, context)
         return
 
     if mode == "admin_channel" and is_admin(user.id):
@@ -218,9 +204,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # دالة التنفيذ في الخلفية
 # ═══════════════════════════════════════════
 
-async def run_deploy_task(application, chat_id, sso_url, image, status_msg, cost, is_first):
+async def run_deploy_task(application, chat_id, sso_url, image, status_msg, cost, is_first, context):
     async with deploy_semaphore:
-        success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg)
+        success, final_url, domain, duration = await run_sso_flow(None, application, sso_url, image, chat_id, status_msg, context)
 
         if success:
             if is_first: await db.set_first_deploy_done(chat_id)
