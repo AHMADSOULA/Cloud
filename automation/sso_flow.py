@@ -85,7 +85,6 @@ def extract_project_id(url):
     return match.group(1) if match else None
 
 def extract_email_from_url(url):
-    """استخراج الإيميل من الرابط (يدعم #Email= أو %40)"""
     match = re.search(r'Email=([^&#]+)', url)
     if match:
         return unquote(match.group(1))
@@ -116,44 +115,46 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
         try:
             await update_msg(status_msg, "🔄 <b>جاري الدخول...</b>")
             await page.goto(sso_url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(2000) # انتظار التحميل الأولي
+            await page.wait_for_timeout(2000)
 
             if "accounts.google.com" in get_current_domain(page):
-                # 1. استخراج الإيميل من الرابط وكتابته
+                # 1. الإيميل
                 email = extract_email_from_url(sso_url)
                 if email:
                     email_input = page.locator('input[type="email"]')
                     if await email_input.is_visible(timeout=5000):
                         await email_input.fill(email)
                         await page.wait_for_timeout(500)
-                        
-                        # الضغط على زر Next بعد الإيميل
                         next_btn = page.get_by_role("button", name="Next")
                         if await next_btn.is_visible():
                             await next_btn.click()
                         else:
                             await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(3000)
+                        await page.wait_for_timeout(2000)
 
-                # 2. معالجة كلمة السر
+                # 🔥 2. معالجة كلمة السر (تم إصلاحها لتنتظر بذكاء)
                 pwd_input = page.locator('input[type="password"]')
-                if await pwd_input.is_visible(timeout=5000):
+                try:
+                    # ننتظر حتى 15 ثانية حتى يظهر حقل كلمة السر
+                    await pwd_input.wait_for(state="visible", timeout=15000)
+                    
+                    # إذا ظهر الحقل، نتحقق إذا كانت الكلمة موجودة في الرابط
                     pwd_match = re.search(r'password=([^&]+)', sso_url)
                     pwd = pwd_match.group(1) if pwd_match else None
 
                     if not pwd:
-                        # نطلب كلمة السر من المستخدم ديناميكياً
+                        # نطلب كلمة السر من المستخدم ونوقف المتصفح
                         user_context.user_data['password_event'] = asyncio.Event()
                         user_context.user_data['waiting_for_password'] = True
                         user_context.user_data['password_value'] = None
                         
                         await update_msg(status_msg, "🔐 <b>مطلوب كلمة السر...</b>\n\nأرسل كلمة السر هنا.")
                         
-                        # المتصفح يتوقف هنا وينتظر حتى يضغط المستخدم إرسال في تيليجرام
                         try:
-                            await asyncio.wait_for(user_context.user_data['password_event'].wait(), timeout=180) # 3 دقائق مهلة
+                            # ننتظر المستخدم لمدة 3 دقائق
+                            await asyncio.wait_for(user_context.user_data['password_event'].wait(), timeout=180)
                         except asyncio.TimeoutError:
-                            raise LoginFailedError("انتهت مهلة انتظار كلمة السر.")
+                            raise LoginFailedError("انتهت مهلة انتظار كلمة السر (3 دقائق).")
                             
                         pwd = user_context.user_data.get('password_value')
                         user_context.user_data['waiting_for_password'] = False
@@ -162,13 +163,16 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                     if pwd:
                         await pwd_input.fill(pwd)
                         await page.wait_for_timeout(500)
-                        # الضغط على Next بعد الباسورد
                         next_btn = page.get_by_role("button", name="Next")
                         if await next_btn.is_visible():
                             await next_btn.click()
                         else:
                             await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(3000) # انتظار التحويل
+                        await page.wait_for_timeout(3000)
+
+                except PlaywrightTimeoutError:
+                    # إذا لم يظهر حقل كلمة السر بعد 15 ثانية، قد يكون الرابط دخل مباشرة
+                    pass
 
             await step1_welcome_screen(page)
             
@@ -182,6 +186,7 @@ async def run_sso_flow(update, context, sso_url, image, chat_id, status_msg, use
                     break
                 
                 if "accounts.google.com" == domain:
+                    # إذا بقينا عالقين في صفحة الدخول، نرفع خطأ
                     raise LoginFailedError("الرابط منتهي الصلاحية أو كلمة السر غير صحيحة.")
                 
                 await step2_tos_and_country(page)
