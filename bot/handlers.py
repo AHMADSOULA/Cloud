@@ -1,14 +1,12 @@
 # bot/handlers.py
-import asyncio
 import os
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update
 from telegram.ext import ContextTypes
 from bot import messages
 from bot.keyboards import main_menu, admin_menu
 from database import db
 from utils.helpers import extract_urls
 from utils.logger import get_logger
-from utils.error_reporter import notify_admin
 from config import config
 from automation.sso_flow import run_sso_flow
 
@@ -16,10 +14,6 @@ log = get_logger("Handlers")
 
 def is_admin(user_id: int) -> bool:
     return user_id == config.ADMIN_ID
-
-# ═══════════════════════════════════════════
-# الأوامر الأساسية
-# ═══════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -48,7 +42,7 @@ async def request_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ تم إرسال طلبك.")
 
 # ═══════════════════════════════════════════
-# Cloud Run Flow & Password Handling
+# Cloud Run Flow
 # ═══════════════════════════════════════════
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -61,7 +55,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     sso_url = urls[0]
     
-    # فحص كلمة السر (إذا لم يوجد password أو token)
+    # فحص كلمة السر
     if "password=" not in sso_url.lower() and "token=" not in sso_url.lower():
         context.user_data['pending_sso_url'] = sso_url
         context.user_data['waiting_for_password'] = True
