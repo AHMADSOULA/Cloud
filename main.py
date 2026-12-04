@@ -13,9 +13,18 @@ async def post_init(app):
     await init_db()
     from database import db
     await db.register_user(config.ADMIN_ID, "ADMIN")
-    # 🔥 تشغيل نظام الطابور
-    app.create_task(handlers.queue_worker(app))
     log.info("Bot startup completed")
+    try:
+        await app.bot.send_message(chat_id=config.ADMIN_ID, text="🟢 البوت بدأ التشغيل بنجاح (بدون طابور، يعمل بالتوازي).")
+    except Exception:
+        log.exception("Startup notification failed")
+
+async def post_stop(app):
+    log.warning("Bot stopped gracefully")
+    try:
+        await app.bot.send_message(chat_id=config.ADMIN_ID, text="🟠 البوت توقف بشكل طبيعي.")
+    except Exception:
+        log.exception("Shutdown notification failed")
 
 async def error_handler(update, context):
     err = context.error
@@ -26,10 +35,13 @@ def main():
     if not config.BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is missing.")
         
-    app = (Application.builder().token(config.BOT_TOKEN).post_init(post_init).build())
+    app = (Application.builder().token(config.BOT_TOKEN).post_init(post_init).post_stop(post_stop).build())
+    
     app.add_error_handler(error_handler)
+    
     app.add_handler(CommandHandler("start", handlers.start))
     app.add_handler(CommandHandler("cancel", handlers.cancel_cmd))
+    
     app.add_handler(CallbackQueryHandler(handlers.button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.handle_text))
     
